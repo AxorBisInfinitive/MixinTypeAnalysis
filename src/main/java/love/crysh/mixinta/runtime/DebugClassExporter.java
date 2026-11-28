@@ -4,13 +4,13 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Set;
-import java.util.logging.Level;
-import java.util.logging.Logger;
 import java.util.stream.Stream;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** 导出已发布的字节码，文件和日志设施的异常均不影响类定义。 */
 final class DebugClassExporter {
-    private static final Logger LOG = Logger.getLogger("love.crysh.mixinta.runtime");
+    private static final Logger LOG = LoggerFactory.getLogger("mixinta.runtime");
     private final Path directory;
     private final boolean enabled;
 
@@ -38,7 +38,7 @@ final class DebugClassExporter {
             Files.write(file, bytes);
         } catch (IOException | RuntimeException failure) {
             try {
-                LOG.log(Level.WARNING, "MixinTA could not export " + name + " to " + directory, failure);
+                LOG.warn("MixinTA could not export {} to {}", name, directory, failure);
             } catch (Throwable loggingFailure) {
                 // 调试输出与日志处理失败不能改变已发布的转换结果。
             }

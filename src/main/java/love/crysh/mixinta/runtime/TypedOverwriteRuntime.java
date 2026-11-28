@@ -21,7 +21,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.logging.Logger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** 从当前 Knot 的配置与来源建立分析批次，在实际修改类定义前整批发布。 */
 public final class TypedOverwriteRuntime {
@@ -37,7 +38,7 @@ public final class TypedOverwriteRuntime {
     }
 
     private static final ClassLoader LOADER = TypedOverwriteRuntime.class.getClassLoader();
-    private static final Logger LOG = Logger.getLogger("love.crysh.mixinta.runtime");
+    private static final Logger LOG = LoggerFactory.getLogger("mixinta.runtime");
     private static final DebugClassExporter EXPORTER = DebugClassExporter.configured();
     private static final Object MONITOR = new Object();
     private static final Set<String> PARTICIPANTS = ConcurrentHashMap.newKeySet();
@@ -98,7 +99,8 @@ public final class TypedOverwriteRuntime {
         }
         try {
             agent = AgentBootstrap.connect(LOADER, TypedOverwriteRuntime::prepareMixin,
-                    TypedOverwriteRuntime::publishedClass, TypedOverwriteRuntime::transformEvent, TypedOverwriteRuntime::fail);
+                    TypedOverwriteRuntime::publishedClass, TypedOverwriteRuntime::transformEvent,
+                    TypedOverwriteRuntime::logAgentError, TypedOverwriteRuntime::fail);
             classSources = new KnotClassSources(LOADER);
             transition(Phase.BOOTSTRAPPED);
             logFine("MixinTA bootstrap connected");
@@ -1121,9 +1123,17 @@ public final class TypedOverwriteRuntime {
 
     private static void logFine(String message) {
         try {
-            LOG.fine(message);
+            LOG.debug(message);
         } catch (Throwable loggingFailure) {
             // 日志设施的异常不能改变生命周期、分析结果或类定义。
+        }
+    }
+
+    private static void logAgentError(String message, Throwable failure) {
+        try {
+            LoggerFactory.getLogger("mixinta.runtime.agent").error(message, failure);
+        } catch (Throwable loggingFailure) {
+            // Agent 日志跨 ClassLoader 转发失败时仍须拒绝无效类定义。
         }
     }
 

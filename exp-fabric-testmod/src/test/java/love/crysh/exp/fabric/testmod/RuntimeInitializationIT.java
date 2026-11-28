@@ -238,7 +238,7 @@ class RuntimeInitializationIT {
     }
 
     @Test
-    void keepsThePublishedResultWhenTheMetricsHandlerFails() throws Exception {
+    void keepsThePublishedResultWhenTheMetricsAppenderFails() throws Exception {
         Result result = launch("metrics-logger-failure", "", Map.of(), List.of(), false,
                 List.of("-Dprobe.failMetricsLogger=true"));
         result.success();
@@ -249,7 +249,7 @@ class RuntimeInitializationIT {
     @ParameterizedTest
     @ValueSource(strings = {"MixinTA discovered classes=", "MixinTA phase=CONFIGURING", "MixinTA declarations prepared",
             "MixinTA batch ready", "MixinTA verified Mixin input", "MixinTA verified definition input", "MixinTA waiting for batch"})
-    void keepsRuntimeResultsWhenAnOrdinaryLogHandlerThrows(String message) throws Exception {
+    void keepsRuntimeResultsWhenAnOrdinaryLogAppenderThrows(String message) throws Exception {
         List<String> options = new ArrayList<>(List.of("-Dprobe.failRuntimeLogger=" + message));
         if (message.equals("MixinTA waiting for batch")) options.add("-Dprobe.concurrent=true");
         Result result = launch("runtime-logger-" + message.replace(' ', '-').replace('=', '-'), "", Map.of(), List.of(), false, options);
@@ -260,7 +260,7 @@ class RuntimeInitializationIT {
     }
 
     @Test
-    void returnsDefinitionBytesWhenTheVerificationLogHandlerThrows() throws Exception {
+    void returnsDefinitionBytesWhenTheVerificationLogAppenderThrows() throws Exception {
         Result result = launch("direct-definition-logger", """
                 love.crysh.exp.fabric.testmod.initialization.InitializationProbeRuntime.defineIndexedCaller(false);
                 """, Map.of(), List.of(), false, List.of("-Dprobe.sourceMutation=unchanged",
@@ -362,7 +362,7 @@ class RuntimeInitializationIT {
     }
 
     @Test
-    void retainsTheOriginalFailureWhenTheFailureHandlerThrows() throws Exception {
+    void retainsTheOriginalFailureWhenTheFailureAppenderThrows() throws Exception {
         Result result = launch("failure-logger-after-publication", """
                 org.spongepowered.asm.mixin.Mixins.addConfiguration("late.mixins.json");
                 try {
@@ -383,7 +383,7 @@ class RuntimeInitializationIT {
     }
 
     @Test
-    void finishesFailedAnalysisMetricsWhenTheFailureHandlerThrows() throws Exception {
+    void finishesFailedAnalysisMetricsWhenTheFailureAppenderThrows() throws Exception {
         Result result = launch("failure-logger-during-analysis", "", Map.of(), List.of(), false,
                 List.of("-Dprobe.changeOriginal=true", "-Dprobe.verifyFailure=true", "-Dprobe.failFailureLogger=true"));
         result.failureBeforeBusiness("TARGET_CHANGED_AFTER_PREPARATION", "FAILURE_RETAINED OUTPUTS_ABSENT");

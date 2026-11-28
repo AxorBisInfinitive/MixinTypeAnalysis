@@ -20,17 +20,15 @@ import java.lang.instrument.Instrumentation;
 import java.security.ProtectionDomain;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.UnaryOperator;
-import java.util.logging.Level;
-import java.util.logging.Logger;
 
 /**
  * 此类由 app ClassLoader 定义，回调使用 JDK 接口跨越 app 与 Knot 的边界。
  * ASM 和 Mixin API 必须由共同父 ClassLoader 提供。
  */
 public final class RuntimeAgent implements ClassFileTransformer {
-    private static final Logger LOG = Logger.getLogger("love.crysh.mixinta.runtime.agent");
     private static final String MIXIN_INFO = "org/spongepowered/asm/mixin/transformer/MixinInfo";
     private static final String MIXIN_TRANSFORMER = "org/spongepowered/asm/mixin/transformer/MixinTransformer";
     private static final String MIXIN_CONFIG = "org/spongepowered/asm/mixin/transformer/MixinConfig";
@@ -39,7 +37,8 @@ public final class RuntimeAgent implements ClassFileTransformer {
     private static final String SYNTHETIC_REGISTRY = "org/spongepowered/asm/mixin/transformer/SyntheticClassRegistry";
     private static final String MIXIN_GENERATOR = "org/spongepowered/asm/mixin/transformer/MixinClassGenerator";
     private record Callbacks(UnaryOperator<Object> preparation,
-            BiFunction<ClassLoader, Object[], byte[]> publication, BiFunction<Object[], byte[], byte[]> cache) { }
+            BiFunction<ClassLoader, Object[], byte[]> publication, BiFunction<Object[], byte[], byte[]> cache,
+            BiConsumer<String, Throwable> log) { }
 
     private static volatile Callbacks callbacks;
     private static volatile boolean hooked;
@@ -95,9 +94,9 @@ public final class RuntimeAgent implements ClassFileTransformer {
     }
 
     public static void connect(UnaryOperator<Object> prepare, BiFunction<ClassLoader, Object[], byte[]> publish,
-            BiFunction<Object[], byte[], byte[]> cached) {
+            BiFunction<Object[], byte[], byte[]> cached, BiConsumer<String, Throwable> logger) {
         Callbacks installed = new Callbacks(Objects.requireNonNull(prepare), Objects.requireNonNull(publish),
-                Objects.requireNonNull(cached));
+                Objects.requireNonNull(cached), Objects.requireNonNull(logger));
         synchronized (RuntimeAgent.class) {
             if (!hooked || !cacheHooked || !configurationHooked || !applicationHooked || !validationHooked
                     || !visibilityHooked || !registryHooked || !generationHooked || callbacks != null) {
@@ -268,7 +267,7 @@ public final class RuntimeAgent implements ClassFileTransformer {
         } catch (Throwable failure) {
             // JVM 会忽略 transformer 抛出的异常。非法 class 数据确保 defineClass 失败。
             try {
-                LOG.log(Level.SEVERE, "MixinTA class transformation failed for " + name, failure);
+                current.log().accept("MixinTA class transformation failed for " + name, failure);
             } catch (Throwable ignored) {
                 // 日志设施失败时继续拒绝类定义。
             }

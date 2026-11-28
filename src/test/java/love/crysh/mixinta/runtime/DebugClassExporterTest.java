@@ -2,15 +2,14 @@ package love.crysh.mixinta.runtime;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import love.crysh.mixinta.testsupport.LogCapture;
+import org.apache.logging.log4j.core.LogEvent;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.logging.Handler;
-import java.util.logging.LogRecord;
-import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -55,25 +54,20 @@ class DebugClassExporterTest {
     }
 
     @Test
-    void keepsIoAndLogHandlerFailuresOutOfTheCaller() throws Exception {
+    void keepsIoAndLogAppenderFailuresOutOfTheCaller() throws Exception {
         Path blocked = directory.resolve("blocked");
         Files.write(blocked, new byte[] {1});
-        Logger logger = Logger.getLogger("love.crysh.mixinta.runtime");
         AtomicInteger warnings = new AtomicInteger();
-        Handler handler = new Handler() {
-            @Override public void publish(LogRecord record) {
+        try (var logs = new LogCapture(event -> {
+            if (event.getLoggerName().equals("mixinta.runtime")
+                    && event.getLevel().name().equals("WARN")
+                    && event.getMessage().getFormattedMessage().startsWith("MixinTA could not export ")) {
                 warnings.incrementAndGet();
-                throw new IllegalStateException("handler failed");
+                throw new IllegalStateException("test log appender failed");
             }
-            @Override public void flush() { }
-            @Override public void close() { }
-        };
-        logger.addHandler(handler);
-        try {
+        })) {
             assertDoesNotThrow(() -> new DebugClassExporter(blocked, true).export("sample/Target", new byte[] {2}));
             assertEquals(1, warnings.get());
-        } finally {
-            logger.removeHandler(handler);
         }
         assertArrayEquals(new byte[] {1}, Files.readAllBytes(blocked));
     }

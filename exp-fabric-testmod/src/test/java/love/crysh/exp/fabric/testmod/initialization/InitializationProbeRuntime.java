@@ -4,6 +4,12 @@ import love.crysh.mixinta.runtime.TypedOverwriteRuntime;
 import net.fabricmc.loader.impl.FabricLoaderImpl;
 import net.fabricmc.loader.impl.game.GameProvider.BuiltinTransform;
 import net.fabricmc.loader.impl.launch.FabricLauncherBase;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.LoggerContext;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.LoggerConfig;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.ClassNode;
@@ -21,17 +27,13 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.logging.ConsoleHandler;
-import java.util.logging.Handler;
-import java.util.logging.Level;
-import java.util.logging.LogRecord;
-import java.util.logging.Logger;
 
 /** 测试侧观察正式运行时，加载时序和故障由测试模组制造。 */
 public final class InitializationProbeRuntime {
     private static final ClassLoader LOADER = InitializationProbeRuntime.class.getClassLoader();
     private static final List<Thread> THREADS = new ArrayList<>();
     private static final ConcurrentLinkedQueue<Throwable> ERRORS = new ConcurrentLinkedQueue<>();
+    private static final ConcurrentLinkedQueue<LogEvent> LOG_EVENTS = new ConcurrentLinkedQueue<>();
     private static final CountDownLatch WAITERS = new CountDownLatch(2);
     private static final Set<String> VERIFIED_MIXIN_INPUTS = ConcurrentHashMap.newKeySet();
     private static final Set<String> VERIFIED_DEFINITION_INPUTS = ConcurrentHashMap.newKeySet();
@@ -41,18 +43,34 @@ public final class InitializationProbeRuntime {
 
     public static void bootstrap() {
         System.out.println("ADAPTER_START");
-        Logger logger = Logger.getLogger("love.crysh.mixinta.runtime");
-        logger.setLevel(Level.FINE);
-        logger.setUseParentHandlers(false);
-        ConsoleHandler errors = new ConsoleHandler();
-        errors.setLevel(Level.WARNING);
-        logger.addHandler(errors);
-        logger.addHandler(new Handler() {
-            @Override
-            public void publish(LogRecord record) {
-                String message = record.getMessage();
-                if ("love.crysh.mixinta.runtime.agent".equals(record.getLoggerName())) {
-                    if (record.getLevel() != Level.SEVERE || record.getThrown() == null) {
+        LoggerContext context = (LoggerContext) LogManager.getContext(false);
+        LoggerConfig root = context.getConfiguration().getRootLogger();
+        root.setLevel(Level.DEBUG);
+        var appender = new AbstractAppender("mixinta-probe", null, null, false) {
+            @Override public void append(LogEvent event) {
+                LogEvent captured = event.toImmutable();
+                LOG_EVENTS.add(captured);
+                observeLog(captured);
+            }
+        };
+        appender.start();
+        root.addAppender(appender, Level.DEBUG, null);
+        context.updateLoggers();
+        if (state().equals("BOOTSTRAPPED")) System.out.println("AGENT_CONNECTED");
+        try {
+            FabricLauncherBase.getLauncher().getClassByteArray("love.crysh.exp.Main", true);
+            throw new AssertionError("Application input unexpectedly unlocked during adapter construction");
+        } catch (IllegalStateException expected) {
+            System.out.println("EARLY_INPUT_UNAVAILABLE=" + expected.getMessage());
+        } catch (java.io.IOException failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    private static void observeLog(LogEvent event) {
+                String message = event.getMessage().getFormattedMessage();
+                if ("mixinta.runtime.agent".equals(event.getLoggerName())) {
+                    if (event.getLevel() != Level.ERROR || event.getThrown() == null) {
                         throw new AssertionError("Missing Agent error level or cause");
                     }
                     System.out.println("AGENT_ERROR_LOG_VERIFIED=" + message);
@@ -107,19 +125,6 @@ public final class InitializationProbeRuntime {
                     System.out.println("RUNTIME_LOGGER_FAILURE=" + message);
                     throw new IllegalStateException("Runtime log handler failure");
                 }
-            }
-            @Override public void flush() { }
-            @Override public void close() { }
-        });
-        if (state().equals("BOOTSTRAPPED")) System.out.println("AGENT_CONNECTED");
-        try {
-            FabricLauncherBase.getLauncher().getClassByteArray("love.crysh.exp.Main", true);
-            throw new AssertionError("Application input unexpectedly unlocked during adapter construction");
-        } catch (IllegalStateException expected) {
-            System.out.println("EARLY_INPUT_UNAVAILABLE=" + expected.getMessage());
-        } catch (java.io.IOException failure) {
-            throw new AssertionError(failure);
-        }
     }
 
     private static void startConcurrentLoads() {
@@ -371,18 +376,7 @@ public final class InitializationProbeRuntime {
         };
         var source = new java.security.CodeSource(delayed, new java.security.cert.Certificate[] {certificate});
         var rejection = new java.util.concurrent.atomic.AtomicReference<Throwable>();
-        var metricsRecorded = new java.util.concurrent.atomic.AtomicBoolean();
-        Handler observer = new Handler() {
-            @Override public void publish(LogRecord record) {
-                if (record.getMessage().startsWith("MixinTA metrics ") && record.getMessage().contains(" status=FAILED ")) {
-                    metricsRecorded.set(true);
-                }
-            }
-            @Override public void flush() { }
-            @Override public void close() { }
-        };
-        Logger logger = Logger.getLogger("love.crysh.mixinta.runtime");
-        logger.addHandler(observer);
+        int eventIndex = LOG_EVENTS.size();
         Thread definition = new Thread(() -> {
             try { defineClass(name, bytes, source); }
             catch (Throwable failure) { rejection.set(failure); }
@@ -397,20 +391,26 @@ public final class InitializationProbeRuntime {
             } catch (IllegalStateException expected) {
                 if (!expected.getCause().getMessage().contains("MIXIN_CONFIGURATION_CHANGED")) throw expected;
             }
-            if (metricsRecorded.get()) throw new AssertionError("Failure metrics preceded definition check completion");
+            if (hasFailedMetricsAfter(eventIndex)) throw new AssertionError("Failure metrics preceded definition check completion");
             released.countDown();
             definition.join(10000);
             if (definition.isAlive()) throw new AssertionError("Definition check is stuck");
             if (!(rejection.get() instanceof ClassFormatError)) throw new AssertionError("In-flight definition was accepted", rejection.get());
-            if (!metricsRecorded.get()) throw new AssertionError("Failure metrics were not recorded");
+            if (!hasFailedMetricsAfter(eventIndex)) throw new AssertionError("Failure metrics were not recorded");
             verifyPersistentFailure(published);
             System.out.println("IN_FLIGHT_DEFINITION_REJECTED");
             System.out.println("DEFINITION_METRICS_SETTLED");
         } finally {
             released.countDown();
             definition.join(10000);
-            logger.removeHandler(observer);
         }
+    }
+
+    private static boolean hasFailedMetricsAfter(int eventIndex) {
+        return LOG_EVENTS.stream().skip(eventIndex).anyMatch(event -> {
+            String message = event.getMessage().getFormattedMessage();
+            return message.startsWith("MixinTA metrics ") && message.contains(" status=FAILED ");
+        });
     }
 
     public static void defineIndexedCaller(boolean wrongCodeSource) throws Exception {

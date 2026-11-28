@@ -8,6 +8,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
+import java.util.function.BiConsumer;
 import java.util.function.UnaryOperator;
 import java.util.jar.JarFile;
 
@@ -33,6 +34,7 @@ final class AgentBootstrap {
 
     static Connection connect(ClassLoader loader, UnaryOperator<Object> preparation,
             BiFunction<ClassLoader, Object[], byte[]> publication, BiFunction<Object[], byte[], byte[]> cache,
+            BiConsumer<String, Throwable> logger,
             BiFunction<String, String, IllegalStateException> failure) throws Exception {
         Path jar = Path.of(AgentBootstrap.class.getProtectionDomain().getCodeSource().getLocation().toURI());
         Class<?> agent = attachAgent(jar);
@@ -40,8 +42,8 @@ final class AgentBootstrap {
                 || Class.forName(MixinEnvironment.class.getName(), false, agent.getClassLoader()) != MixinEnvironment.class) {
             throw failure.apply("UNSHARED_TRANSFORMER_API", "ASM and Mixin must resolve to the same API classes");
         }
-        agent.getMethod("connect", UnaryOperator.class, BiFunction.class, BiFunction.class)
-                .invoke(null, preparation, publication, cache);
+        agent.getMethod("connect", UnaryOperator.class, BiFunction.class, BiFunction.class, BiConsumer.class)
+                .invoke(null, preparation, publication, cache, logger);
         preloadSupport(jar, loader);
         return new Connection(agent);
     }

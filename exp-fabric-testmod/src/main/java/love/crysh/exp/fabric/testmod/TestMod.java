@@ -1,12 +1,12 @@
 package love.crysh.exp.fabric.testmod;
 
-import java.util.logging.Logger;
-
 import love.crysh.exp.Scenario;
 import net.fabricmc.api.ModInitializer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class TestMod implements ModInitializer {
-    private static final Logger LOG = Logger.getLogger("love.crysh.exp.fabric.testmod");
+    private static final Logger LOG = LoggerFactory.getLogger("exp_fabric_testmod");
 
     private static final long EXPECTED_PRIMARY = 6_364_414_937_599_647_397L;
     private static final long EXPECTED_SECONDARY = 4_733_692_777_418_419_155L;
@@ -24,8 +24,8 @@ public final class TestMod implements ModInitializer {
         }
 
         LOG.info("MIXINTA_STRESS_SCENARIO=PASS");
-        LOG.info("PRIMARY=" + primary);
-        LOG.info("SECONDARY=" + secondary);
-        LOG.info("COMBINED=" + combined);
+        LOG.info("PRIMARY={}", primary);
+        LOG.info("SECONDARY={}", secondary);
+        LOG.info("COMBINED={}", combined);
     }
 }

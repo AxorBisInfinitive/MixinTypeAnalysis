@@ -3,6 +3,8 @@ package love.crysh.mixinta.runtime;
 import love.crysh.mixinta.analysis.AnalysisMetrics;
 import love.crysh.mixinta.model.MethodKey;
 import love.crysh.mixinta.testsupport.BytecodeFixtures;
+import love.crysh.mixinta.testsupport.LogCapture;
+import org.apache.logging.log4j.core.LogEvent;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -22,10 +24,6 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
-import java.util.logging.Handler;
-import java.util.logging.Level;
-import java.util.logging.LogRecord;
-import java.util.logging.Logger;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -184,22 +182,17 @@ class TypedOverwriteRuntimeTest {
     }
 
     @Test
-    void keepsPhaseChangesWhenTheLogFilterThrows() throws Exception {
+    void keepsPhaseChangesWhenTheLogAppenderThrows() throws Exception {
         try (var fixture = new Fixture(directory)) {
-            var previousFilter = fixture.logger.getFilter();
-            fixture.logger.setFilter(record -> { throw new IllegalStateException("filter rejected event"); });
-            try {
-                Field phase = field("phase");
-                @SuppressWarnings({"unchecked", "rawtypes"})
-                Object inactive = Enum.valueOf((Class) phase.getType(), "INACTIVE");
-                var transition = TypedOverwriteRuntime.class.getDeclaredMethod("transition", phase.getType());
-                transition.setAccessible(true);
-                assertDoesNotThrow(() -> transition.invoke(null, inactive));
-                assertEquals("INACTIVE", phase.get(null).toString());
-                assertNull(field("failure").get(null));
-            } finally {
-                fixture.logger.setFilter(previousFilter);
-            }
+            fixture.failAllLogs = true;
+            Field phase = field("phase");
+            @SuppressWarnings({"unchecked", "rawtypes"})
+            Object inactive = Enum.valueOf((Class) phase.getType(), "INACTIVE");
+            var transition = TypedOverwriteRuntime.class.getDeclaredMethod("transition", phase.getType());
+            transition.setAccessible(true);
+            assertDoesNotThrow(() -> transition.invoke(null, inactive));
+            assertEquals("INACTIVE", phase.get(null).toString());
+            assertNull(field("failure").get(null));
         }
     }
 
@@ -500,20 +493,9 @@ class TypedOverwriteRuntimeTest {
         final Set<String> frozenBefore;
         final Set<String> participants;
         final Set<String> participantsBefore;
-        final Logger logger = Logger.getLogger("love.crysh.mixinta.runtime");
-        final Level level = logger.getLevel();
-        final boolean parentHandlers = logger.getUseParentHandlers();
         boolean failLogger;
-        final Handler handler = new Handler() {
-            @Override public void publish(LogRecord record) {
-                events.add(record.getMessage());
-                if (failLogger && record.getMessage().equals("MixinTA failure retained")) {
-                    throw new IllegalStateException("failure logger rejected event");
-                }
-            }
-            @Override public void flush() { }
-            @Override public void close() { }
-        };
+        boolean failAllLogs;
+        final LogCapture logs = new LogCapture(event -> capture(event));
 
         Fixture(Path directory) throws Exception {
             @SuppressWarnings("unchecked")
@@ -551,9 +533,15 @@ class TypedOverwriteRuntimeTest {
             @SuppressWarnings({"rawtypes", "unchecked"})
             Object ready = Enum.valueOf((Class) phase.getType(), "READY");
             set("phase", ready);
-            logger.setLevel(Level.FINE);
-            logger.setUseParentHandlers(false);
-            logger.addHandler(handler);
+        }
+
+        private void capture(LogEvent event) {
+            if (!event.getLoggerName().startsWith("mixinta.runtime")) return;
+            String message = event.getMessage().getFormattedMessage();
+            events.add(message);
+            if (failAllLogs || failLogger && message.equals("MixinTA failure retained")) {
+                throw new IllegalStateException("test log appender failed");
+            }
         }
 
         void set(String name, Object value) throws Exception {
@@ -585,9 +573,7 @@ class TypedOverwriteRuntimeTest {
         }
 
         @Override public void close() throws Exception {
-            logger.removeHandler(handler);
-            logger.setLevel(level);
-            logger.setUseParentHandlers(parentHandlers);
+            logs.close();
             for (var entry : saved.entrySet()) entry.getKey().set(null, entry.getValue());
             frozenInputs.clear();
             frozenInputs.addAll(frozenBefore);
