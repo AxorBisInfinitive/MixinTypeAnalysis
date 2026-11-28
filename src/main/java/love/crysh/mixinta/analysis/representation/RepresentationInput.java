@@ -4,6 +4,7 @@ import love.crysh.mixinta.analysis.container.ContainerAnalysis;
 import love.crysh.mixinta.analysis.container.ContainerFlow;
 import love.crysh.mixinta.analysis.container.ContainerSummary;
 import love.crysh.mixinta.analysis.declaration.RepresentationRule;
+import love.crysh.mixinta.bytecode.InputSymbols;
 import love.crysh.mixinta.analysis.flow.OriginValue;
 import love.crysh.mixinta.anno.TypeRule;
 import love.crysh.mixinta.model.InstructionLocation;
@@ -34,12 +35,18 @@ final class RepresentationInput {
     private final List<CallCandidate> unboxes;
     private final List<LocalCandidate> locals;
     final RepresentationWork work = new RepresentationWork();
+    final InputSymbols inputSymbols;
 
     record CallCandidate(AnalysisSite site, MethodInsnNode call) { }
     record LocalCandidate(AnalysisSite site, OriginValue value) { }
 
     RepresentationInput(ContainerAnalysis containers, Set<MethodKey> targets) {
+        this(containers, targets, InputSymbols.empty());
+    }
+
+    RepresentationInput(ContainerAnalysis containers, Set<MethodKey> targets, InputSymbols inputSymbols) {
         this.containers = containers;
+        this.inputSymbols = inputSymbols;
         Map<AbstractInsnNode, AnalysisSite> sites = new IdentityHashMap<>();
         Map<InstructionLocation, AbstractInsnNode> nodes = new LinkedHashMap<>();
         Map<InstructionLocation, ProgramPoint> points = new LinkedHashMap<>();

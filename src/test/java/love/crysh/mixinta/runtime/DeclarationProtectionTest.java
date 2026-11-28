@@ -34,10 +34,10 @@ class DeclarationProtectionTest {
     }
 
     @Test
-    void nativeOverwriteDoesNotCreateMigrationProtection() {
+    void unchangedDescriptorProtectsOnlyItsTarget() {
         var protection = new DeclarationProtection();
         protection.register(declaration("div(II)I", "(II)I"));
-        assertFalse(protection.protects("sample/Subject", new byte[] {0}));
+        assertTrue(protection.protects("sample/Subject", new byte[] {0}));
         assertFalse(protection.protects("sample/Caller", new byte[] {0}));
         assertEquals(0, protection.inspections());
     }

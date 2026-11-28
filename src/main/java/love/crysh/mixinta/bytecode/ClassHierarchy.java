@@ -78,24 +78,54 @@ public final class ClassHierarchy {
     }
 
     private MethodKey resolveUncached(String owner, String name, String descriptor) {
-        Set<String> visited = new HashSet<>();
-        ArrayDeque<String> pending = new ArrayDeque<>();
-        pending.add(owner);
-        while (!pending.isEmpty()) {
-            String current = pending.removeFirst();
-            if (!visited.add(current)) {
-                continue;
-            }
-            ClassNode node = get(current);
-            if (ClassFiles.findMethod(node, name, descriptor) != null) {
-                return new MethodKey(current, name, descriptor);
-            }
-            if (node.superName != null) {
-                pending.addFirst(node.superName);
-            }
-            pending.addAll(node.interfaces);
+        ClassNode root = get(owner);
+        if (name.equals("<init>")) {
+            return ClassFiles.findMethod(root, name, descriptor) == null ? null : new MethodKey(owner, name, descriptor);
         }
-        return null;
+        Set<String> interfaces = new HashSet<>();
+        Set<String> classesVisited = new HashSet<>();
+        String currentClass = owner;
+        while (currentClass != null && classesVisited.add(currentClass)) {
+            ClassNode node = get(currentClass);
+            if (ClassFiles.findMethod(node, name, descriptor) != null) return new MethodKey(currentClass, name, descriptor);
+            interfaces.addAll(node.interfaces);
+            if ((node.access & Opcodes.ACC_INTERFACE) != 0) {
+                var objectMethod = ClassFiles.findMethod(get("java/lang/Object"), name, descriptor);
+                if (objectMethod != null && (objectMethod.access & (Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC)) == Opcodes.ACC_PUBLIC) {
+                    return new MethodKey("java/lang/Object", name, descriptor);
+                }
+                break;
+            }
+            currentClass = node.superName;
+        }
+        var maximal = maximallySpecificInterfaces(interfaces, name, descriptor);
+        var defaults = maximal.stream().filter(candidate ->
+                (ClassFiles.findMethod(get(candidate.owner()), name, descriptor).access & Opcodes.ACC_ABSTRACT) == 0).toList();
+        if (defaults.size() == 1) return defaults.getFirst();
+        return defaults.isEmpty() && !maximal.isEmpty() ? maximal.getFirst() : null;
+    }
+
+    /** 特殊调用的方法选择依赖 caller，符号解析结果不能直接充当执行方法。 */
+    public MethodKey selectInvocation(MethodKey caller, MethodKey symbol, int opcode) {
+        MethodKey declaration = resolve(symbol.owner(), symbol.name(), symbol.descriptor());
+        if (declaration == null || symbol.name().equals("<init>")
+                || opcode != Opcodes.INVOKESPECIAL && opcode != Opcodes.H_INVOKESPECIAL) return declaration;
+        ClassNode current = get(caller.owner());
+        if ((current.access & Opcodes.ACC_INTERFACE) == 0 && (get(symbol.owner()).access & Opcodes.ACC_INTERFACE) == 0
+                && !caller.owner().equals(symbol.owner()) && isAssignable(symbol.owner(), caller.owner())) {
+            String parent = current.superName;
+            Set<String> visited = new HashSet<>();
+            while (parent != null && visited.add(parent)) {
+                ClassNode node = get(parent);
+                var method = ClassFiles.findMethod(node, symbol.name(), symbol.descriptor());
+                if (method != null && (method.access & Opcodes.ACC_STATIC) == 0) {
+                    return new MethodKey(parent, symbol.name(), symbol.descriptor());
+                }
+                parent = node.superName;
+            }
+            return resolveVirtual(current.superName, symbol.name(), symbol.descriptor());
+        }
+        return declaration;
     }
 
     public boolean hasInheritedMethod(ClassNode node, String name, String descriptor) {
@@ -124,11 +154,18 @@ public final class ClassHierarchy {
             }
             current = node.superName;
         }
+        var implementations = maximallySpecificInterfaces(interfaces, name, descriptor).stream()
+                .filter(candidate -> (ClassFiles.findMethod(get(candidate.owner()), name, descriptor).access & Opcodes.ACC_ABSTRACT) == 0)
+                .toList();
+        return implementations.size() == 1 ? implementations.getFirst() : null;
+    }
+
+    java.util.List<MethodKey> maximallySpecificInterfaces(Set<String> interfaces, String name, String descriptor) {
         Set<MethodKey> candidates = new HashSet<>();
+        Set<String> visited = new HashSet<>();
         ArrayDeque<String> pending = new ArrayDeque<>(interfaces);
-        visited.clear();
         while (!pending.isEmpty()) {
-            current = pending.removeFirst();
+            String current = pending.removeFirst();
             if (!visited.add(current)) continue;
             ClassNode node = get(current);
             var method = ClassFiles.findMethod(node, name, descriptor);
@@ -137,12 +174,11 @@ public final class ClassHierarchy {
             }
             pending.addAll(node.interfaces);
         }
-        var implementations = candidates.stream()
+        return candidates.stream()
                 .filter(candidate -> candidates.stream().noneMatch(other -> !other.equals(candidate)
                         && isAssignable(candidate.owner(), other.owner())))
-                .filter(candidate -> (ClassFiles.findMethod(get(candidate.owner()), name, descriptor).access & Opcodes.ACC_ABSTRACT) == 0)
+                .sorted(java.util.Comparator.comparing(MethodKey::owner))
                 .toList();
-        return implementations.size() == 1 ? implementations.getFirst() : null;
     }
 
     private boolean isInherited(ClassNode child, MethodKey key) {

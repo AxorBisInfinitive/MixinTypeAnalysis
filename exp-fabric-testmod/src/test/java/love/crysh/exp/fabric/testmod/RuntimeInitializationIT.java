@@ -142,7 +142,7 @@ class RuntimeInitializationIT {
             assertEquals("0", result.metrics("INACTIVE", false).get("INSPECTED_CLASSES"));
         } else if (kind.equals("unchanged")) {
             result.contains("RESULT=6", "LOCAL_OVERWRITE_VERIFIED");
-            var metrics = result.metrics("READY", false);
+            var metrics = result.metrics("READY", true);
             assertEquals("1", metrics.get("INSPECTED_CLASSES"));
             assertEquals("0", metrics.get("SNAPSHOT_PARSES"));
         } else {
@@ -302,7 +302,7 @@ class RuntimeInitializationIT {
                 @org.spongepowered.asm.mixin.Mixin(targets="fixture.business.Subject", remap=false)
                 public class SubjectMixin { private int ordinary; }
                 """) : Map.of();
-        boolean published = scope.equals("global");
+        boolean published = !scope.equals("inactive");
         Result result = launch("frozen-" + scope + "-" + mutation + "-" + entry, change + """
                 try {
                     %s
@@ -335,17 +335,16 @@ class RuntimeInitializationIT {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void rejectsAnInFlightDefinitionAfterAnotherThreadRetainsFailure(boolean published) throws Exception {
-        Result result = launch("in-flight-definition-" + published, """
-                love.crysh.exp.fabric.testmod.initialization.InitializationProbeRuntime.verifyInFlightDefinitionRejected(%s);
+    void rejectsAnInFlightDefinitionAfterAnotherThreadRetainsFailure(boolean global) throws Exception {
+        Result result = launch("in-flight-definition-" + global, """
+                love.crysh.exp.fabric.testmod.initialization.InitializationProbeRuntime.verifyInFlightDefinitionRejected(true);
                 System.exit(0);
-                """.formatted(published), Map.of(), List.of(), false,
-                published ? List.of() : List.of("-Dprobe.discovery=unchanged"));
+                """, Map.of(), List.of(), false,
+                global ? List.of() : List.of("-Dprobe.discovery=unchanged"));
         result.success();
-        result.contains("IN_FLIGHT_DEFINITION_REJECTED", "DEFINITION_METRICS_SETTLED", "FAILURE_RETAINED OUTPUTS_"
-                + (published ? "PUBLISHED" : "ABSENT"));
-        result.metrics("READY", published);
-        result.metrics("FAILED", published);
+        result.contains("IN_FLIGHT_DEFINITION_REJECTED", "DEFINITION_METRICS_SETTLED", "FAILURE_RETAINED OUTPUTS_PUBLISHED");
+        result.metrics("READY", true);
+        result.metrics("FAILED", true);
     }
 
     @ParameterizedTest

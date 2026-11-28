@@ -4,6 +4,7 @@ import love.crysh.mixinta.analysis.container.ContainerOperation;
 import love.crysh.mixinta.analysis.container.ContainerSummary;
 import love.crysh.mixinta.analysis.container.StorageId;
 import love.crysh.mixinta.analysis.declaration.Migration;
+import love.crysh.mixinta.bytecode.InputSymbols;
 import love.crysh.mixinta.bytecode.ClassHierarchy;
 import love.crysh.mixinta.model.DependencyKind;
 import love.crysh.mixinta.model.InstructionLocation;
@@ -17,11 +18,11 @@ import java.util.Map;
 
 /** 不依赖阶段可变状态的调用、容器与位置查询。 */
 final class RepresentationQueries {
-    static Migration target(MethodInsnNode call, Map<MethodKey, Migration> targets, ClassHierarchy hierarchy) {
+    static Migration target(MethodKey caller, MethodInsnNode call, Map<MethodKey, Migration> targets, InputSymbols inputSymbols, ClassHierarchy hierarchy) {
         if (targets.keySet().stream().noneMatch(key -> key.name().equals(call.name) && key.descriptor().equals(call.desc))) {
             return null;
         }
-        return targets.get(hierarchy.resolve(call.owner, call.name, call.desc));
+        return targets.get(inputSymbols.select(caller, new MethodKey(call.owner, call.name, call.desc), call.getOpcode(), call.itf, hierarchy));
     }
 
     static InstructionLocation location(AnalysisSite site) {

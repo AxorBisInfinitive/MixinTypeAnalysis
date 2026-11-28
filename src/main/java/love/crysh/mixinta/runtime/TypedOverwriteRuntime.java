@@ -51,8 +51,10 @@ public final class TypedOverwriteRuntime {
     private static final Set<String> FROZEN_INPUTS = ConcurrentHashMap.newKeySet();
     private static final java.net.URL SUPPORT_SOURCE = TypedOverwriteRuntime.class.getProtectionDomain().getCodeSource().getLocation();
     private static final ThreadLocal<SnapshotRequest> REQUEST = new ThreadLocal<>();
+    private static final ThreadLocal<Boolean> GENERATION_QUERY = new ThreadLocal<>();
     private static final Map<String, byte[]> ORIGINALS = new LinkedHashMap<>();
     private static final Map<String, byte[]> RAW_CLASSES = new LinkedHashMap<>();
+    private static final GeneratedClassCache GENERATED_CACHE = new GeneratedClassCache();
     private static KnotClassSources classSources;
     private static KnotClassSources.State sourceState;
     private static ClassSourceIndex sourceIndex;
@@ -66,6 +68,8 @@ public final class TypedOverwriteRuntime {
     private static boolean representationBatch;
     private static Set<String> declarationTargets = Set.of();
     private static Map<String, byte[]> analysisInputs = Map.of();
+    private static Map<String, GeneratedClassSources.Source> generatedSources = Map.of();
+    private static boolean generatedSealed;
     private static Thread owner;
     private static AgentBootstrap.Connection agent;
     private static long definitionVersion;
@@ -94,7 +98,7 @@ public final class TypedOverwriteRuntime {
         }
         try {
             agent = AgentBootstrap.connect(LOADER, TypedOverwriteRuntime::prepareMixin,
-                    TypedOverwriteRuntime::publishedClass, TypedOverwriteRuntime::beforeTransform, TypedOverwriteRuntime::fail);
+                    TypedOverwriteRuntime::publishedClass, TypedOverwriteRuntime::transformEvent, TypedOverwriteRuntime::fail);
             classSources = new KnotClassSources(LOADER);
             transition(Phase.BOOTSTRAPPED);
             logFine("MixinTA bootstrap connected");
@@ -171,6 +175,40 @@ public final class TypedOverwriteRuntime {
         }
     }
 
+    private static byte[] transformEvent(Object[] arguments, byte[] input) {
+        if (arguments.length == 4) {
+            if (phase == Phase.NEW || phase == Phase.BOOTSTRAPPING || phase == Phase.INACTIVE || GENERATION_QUERY.get() != null) return null;
+            GENERATION_QUERY.set(true);
+            try {
+                Object active = MixinEnvironment.getCurrentEnvironment().getActiveTransformer();
+                if (arguments[0] != active) return null;
+                String name = ((String) arguments[1]).replace('.', '/');
+                synchronized (MONITOR) {
+                    checkFailure();
+                    checkGenerationContext(active, arguments[3]);
+                    var source = GeneratedClassSources.snapshot((IMixinTransformer) active).get(name);
+                    if (source == null) {
+                        if (GENERATED_CACHE.contains(name)) throw fail("GENERATED_SOURCE_CHANGED", name + " removed after generation");
+                        return null;
+                    }
+                    RuntimeSnapshot published = result;
+                    if (published != null && published.generatedSources().containsKey(name)) {
+                        GeneratedClassSources.verify(published.generatedSources(), GeneratedClassSources.snapshot((IMixinTransformer) active), false);
+                        return published.afterMixin(name);
+                    }
+                    if (input != null) GENERATED_CACHE.transferred(source, active, arguments[3], input);
+                    return input == null ? GENERATED_CACHE.transfer(source, active, arguments[3]) : input;
+                }
+            } catch (Throwable cause) {
+                retain(cause);
+                throw failureException();
+            } finally {
+                GENERATION_QUERY.remove();
+            }
+        }
+        return beforeTransform(arguments, input);
+    }
+
     private static byte[] beforeTransform(Object[] arguments, byte[] input) {
         if (arguments[0] != MixinEnvironment.getCurrentEnvironment().getActiveTransformer()) return null;
         String binaryName = (String) arguments[1];
@@ -184,6 +222,18 @@ public final class TypedOverwriteRuntime {
         if (request != null && !request.consumed && request.name.equals(name)) {
             request.consumed = true;
             return null;
+        }
+        RuntimeSnapshot published = result;
+        if (input == null && published != null && published.generatedSources().containsKey(name)) {
+            checkConfiguration();
+            return checkedReturn(published.afterMixin(name));
+        }
+        if (input == null) {
+            synchronized (MONITOR) {
+                if (GENERATED_CACHE.contains(name)) {
+                    return transformEvent(new Object[] {arguments[0], binaryName, "generation", MixinEnvironment.getCurrentEnvironment()}, null);
+                }
+            }
         }
         boolean participant = protectsDefinition(name, input);
         synchronized (MONITOR) {
@@ -207,7 +257,6 @@ public final class TypedOverwriteRuntime {
             if (owner != null && !participant) return null;
         }
         if (result != null || phase == Phase.READY) checkConfiguration();
-        if (phase == Phase.READY && result == null) return checkedReturn(null);
         if (result == null) {
             if (!inputsAvailable()) {
                 if (participant) throw fail("INPUT_NOT_READY", name);
@@ -216,7 +265,7 @@ public final class TypedOverwriteRuntime {
             // 在外层转换检查点完成批次，避免进入目标应用过程后嵌套调度。
             advance(true);
         }
-        if (phase == Phase.INACTIVE || phase == Phase.READY && result == null) return checkedReturn(null);
+        if (phase == Phase.INACTIVE) return checkedReturn(null);
         participant = PARTICIPANTS.contains(name);
         if (!participant) return null;
         checkFailure();
@@ -234,6 +283,23 @@ public final class TypedOverwriteRuntime {
             if (owner != null && owner != Thread.currentThread()) {
                 throw fail("CONCURRENT_PREPARATION", "Mixin preparation on " + Thread.currentThread().getName());
             }
+            if (event[0].equals("generation") || event[0].equals("generation-failed") || event[0].equals("generation-missing")) {
+                return generationEvent(event);
+            }
+            if (event[0].equals("generated")) {
+                var info = (org.spongepowered.asm.service.ISyntheticClassInfo) event[2];
+                synchronized (MONITOR) {
+                    checkFailure();
+                    var previous = generatedSources.get(info.getName());
+                    if (generatedSealed && phase == Phase.ANALYZING
+                            && (previous == null || previous.identity() != info)) {
+                        throw fail("GENERATED_SOURCES_CHANGED", info.getName() + " registered after input closure");
+                    }
+                    if (previous != null && previous.identity() != info) throw fail("GENERATED_SOURCE_CHANGED", info.getName());
+                    definitionVersion++;
+                }
+                return null;
+            }
             if (event[0].equals("static")) {
                 Object context = event[1];
                 var getMixin = context.getClass().getMethod("getMixin");
@@ -244,7 +310,7 @@ public final class TypedOverwriteRuntime {
                         (org.objectweb.asm.tree.MethodNode) event[2]);
             }
             if (event[0].equals("validation") || event[0].equals("application")) {
-                DISCOVERY.project(event[1], (ClassNode) event[2], TypedOverwriteRuntime::readCandidate,
+                DISCOVERY.project(event[1], (ClassNode) event[2],
                         event[0].equals("validation"));
                 return event[2];
             }
@@ -268,6 +334,49 @@ public final class TypedOverwriteRuntime {
         } catch (Throwable cause) {
             retain(cause);
             throw failureException();
+        }
+    }
+
+    private static boolean generationEvent(Object[] event) throws Throwable {
+        if (phase == Phase.NEW || phase == Phase.BOOTSTRAPPING || phase == Phase.INACTIVE || GENERATION_QUERY.get() != null) return false;
+        GENERATION_QUERY.set(true);
+        try {
+            IMixinTransformer transformer = (IMixinTransformer) MixinEnvironment.getCurrentEnvironment().getActiveTransformer();
+            if (!GeneratedClassSources.ownsGenerator(transformer, event[1])) return false;
+            String name = ((String) event[3]).replace('.', '/');
+            synchronized (MONITOR) {
+                checkFailure();
+                checkGenerationContext(transformer, event[2]);
+                var sources = GeneratedClassSources.snapshot(transformer);
+                var source = sources.get(name);
+                if (source == null) return false;
+                if (event[0].equals("generation-failed")) throw (Throwable) event[4];
+                if (event[0].equals("generation-missing")) {
+                    GENERATED_CACHE.missing(name);
+                    return false;
+                }
+                ClassNode destination = (ClassNode) event[4];
+                if (Boolean.TRUE.equals(event[5])) {
+                    GENERATED_CACHE.complete(source, transformer, event[2], destination);
+                    definitionVersion++;
+                    return false;
+                }
+                RuntimeSnapshot published = result;
+                if (published != null && published.afterMixin(name) != null && published.generatedSources().containsKey(name)) {
+                    GeneratedClassSources.verify(published.generatedSources(), sources, false);
+                    GeneratedClassCache.copyTo(published.afterMixin(name), destination);
+                    return true;
+                }
+                return GENERATED_CACHE.begin(source, transformer, event[2], destination);
+            }
+        } finally {
+            GENERATION_QUERY.remove();
+        }
+    }
+
+    private static void checkGenerationContext(Object transformer, Object environment) {
+        if (batchEnvironment != null && (batchTransformer != transformer || batchEnvironment != environment)) {
+            throw fail("MIXIN_CONFIGURATION_CHANGED", "generation environment or transformer changed");
         }
     }
 
@@ -344,20 +453,10 @@ public final class TypedOverwriteRuntime {
                 }
             }
             prepared = new TypedOverwriteAnalyzer((ClassByteSource) TypedOverwriteRuntime::readDependency)
-                    .prepareRuntime(ORIGINALS, bindings.mixins(), bindings.targets());
+                    .prepareRuntime(ORIGINALS, bindings.mixins(), bindings.targets(), DISCOVERY::remap);
             DISCOVERY.seal(prepared.mixins(), bindings);
             representationBatch = prepared.hasRepresentationMigrations();
             logFine("MixinTA declarations prepared");
-            if (!prepared.hasMigrations()) {
-                checkConfiguration();
-                checkSources();
-                DISCOVERY.releaseCandidates();
-                RAW_CLASSES.clear();
-                ORIGINALS.clear();
-                sourceIndex.releaseInputs();
-                prepared = null;
-                transition(Phase.READY);
-            }
         } finally {
             declarationNanos += System.nanoTime() - started;
         }
@@ -386,8 +485,11 @@ public final class TypedOverwriteRuntime {
             } finally {
                 METRICS.add(AnalysisMetrics.Stage.OUTPUT, System.nanoTime() - outputStarted);
             }
+            Map<love.crysh.mixinta.model.MethodKey, love.crysh.mixinta.model.MethodKey> identities = new LinkedHashMap<>();
+            prepared.bindings().forEach(binding -> identities.put(binding.staged(), binding.replacement()));
             RuntimeSnapshot snapshot = new RuntimeSnapshot(ORIGINALS, snapshots, transformed,
-                    plan.modifiedClasses(), plan.retiredMethods());
+                    plan.modifiedClasses(), plan.retiredMethods(), identities, generatedSources, prepared.finalizedMethods(),
+                    prepared.introducedDefaultMethods());
             refreshExisting();
             for (String name : snapshot.modifiedClasses()) {
                 if (EXISTING.containsKey(name)) throw fail("EARLY_MODIFIED_CLASS", name);
@@ -413,9 +515,10 @@ public final class TypedOverwriteRuntime {
     }
 
     private static void captureSnapshots(IMixinTransformer transformer, Map<String, byte[]> snapshots) throws Exception {
-        inspectSources();
+        boolean full = prepared.hasMigrations() || !prepared.finalizedMethods().isEmpty() || !prepared.introducedDefaultMethods().isEmpty();
+        if (full) inspectSources();
         refreshExisting();
-        sourceIndex.verifyIncluded(TypedOverwriteRuntime::analysisCandidate);
+        if (full) sourceIndex.verifyIncluded(TypedOverwriteRuntime::analysisCandidate);
         for (var entry : RAW_CLASSES.entrySet()) {
             if (!analysisCandidate(entry.getKey())) continue;
             ClassNode node;
@@ -433,7 +536,7 @@ public final class TypedOverwriteRuntime {
                 sourceIndex.failed(entry.getKey(), failure);
             }
         }
-        sourceIndex.verifyIncluded(TypedOverwriteRuntime::analysisCandidate);
+        if (full) sourceIndex.verifyIncluded(TypedOverwriteRuntime::analysisCandidate);
         refreshExisting();
         for (var entry : ORIGINALS.entrySet()) {
             SnapshotRequest previous = REQUEST.get();
@@ -465,6 +568,8 @@ public final class TypedOverwriteRuntime {
                 else REQUEST.set(previous);
             }
         }
+        captureGenerated(transformer, snapshots, full);
+        generatedSealed = true;
         checkConfiguration();
         analysisInputs = snapshots;
         refreshExisting();
@@ -480,7 +585,7 @@ public final class TypedOverwriteRuntime {
             }
         }
         for (var entry : DEFINITION_INPUTS.entrySet()) {
-            if (!snapshots.containsKey(entry.getKey()) && EXISTING.containsKey(entry.getKey())
+            if (full && !snapshots.containsKey(entry.getKey()) && EXISTING.containsKey(entry.getKey())
                     && !SUPPORT_CLASSES.contains(entry.getKey())) {
                 // 快照期间已经完成定义的生成类以观察到的方法体参与只读分析。
                 ORIGINALS.put(entry.getKey(), entry.getValue().clone());
@@ -489,6 +594,79 @@ public final class TypedOverwriteRuntime {
             }
         }
         PARTICIPANTS.addAll(ORIGINALS.keySet());
+    }
+
+    private static void captureGenerated(IMixinTransformer transformer, Map<String, byte[]> snapshots, boolean full) throws Exception {
+        Set<String> mixins = prepared.bindings().stream().map(binding -> binding.declaration().source().owner())
+                .collect(java.util.stream.Collectors.toSet());
+        Set<String> seen = new java.util.HashSet<>();
+        while (true) {
+            Map<String, GeneratedClassSources.Source> current = GeneratedClassSources.snapshot(transformer);
+            GeneratedClassSources.verify(generatedSources, current, false);
+            generatedSources = current;
+            List<String> pending = current.values().stream().filter(source -> full || mixins.contains(source.mixin()))
+                    .map(GeneratedClassSources.Source::name).filter(name -> !seen.contains(name)).sorted().toList();
+            for (String name : pending) {
+                seen.add(name);
+                PARTICIPANTS.add(name);
+                if (snapshots.containsKey(name)) continue;
+                SnapshotRequest previous = REQUEST.get();
+                REQUEST.set(new SnapshotRequest(name));
+                try {
+                    byte[] bytes = transformer.transformClassBytes(name.replace('/', '.'), name.replace('/', '.'), null);
+                    if (bytes == null) throw fail("GENERATED_INPUT_UNAVAILABLE", current.get(name).toString());
+                    ORIGINALS.put(name, bytes.clone());
+                    snapshots.put(name, bytes.clone());
+                    logFine("MixinTA generated input ready " + name);
+                } finally {
+                    if (previous == null) REQUEST.remove();
+                    else REQUEST.set(previous);
+                }
+            }
+            captureNestHosts(transformer, snapshots);
+            if (pending.isEmpty() && current.equals(GeneratedClassSources.snapshot(transformer))) break;
+        }
+    }
+
+    private static void captureNestHosts(IMixinTransformer transformer, Map<String, byte[]> snapshots) throws Exception {
+        var field = transformer.getClass().getDeclaredField("nestHostCoprocessor");
+        field.setAccessible(true);
+        Object coprocessor = field.get(transformer);
+        var process = coprocessor.getClass().getDeclaredMethod("postProcess", String.class, ClassNode.class);
+        process.setAccessible(true);
+        for (String host : generatedSources.values().stream().filter(source -> snapshots.containsKey(source.name()))
+                .map(GeneratedClassSources.Source::nestHost).filter(name -> !name.isEmpty()).distinct().sorted().toList()) {
+            if (!snapshots.containsKey(host)) {
+                PARTICIPANTS.add(host);
+                byte[] input = readIndexedInput(host);
+                ORIGINALS.put(host, input.clone());
+                Class<?> defined = EXISTING.get(host);
+                if (defined != null) {
+                    snapshots.put(host, agent.captureDefinition(defined));
+                    VERIFIED_SHAPES.add(host);
+                } else {
+                    SnapshotRequest previous = REQUEST.get();
+                    REQUEST.set(new SnapshotRequest(host));
+                    try {
+                        snapshots.put(host, transformer.transformClassBytes(host.replace('/', '.'), host.replace('/', '.'), input));
+                    } finally {
+                        if (previous == null) REQUEST.remove();
+                        else REQUEST.set(previous);
+                    }
+                }
+            }
+            ClassNode node = ClassFiles.read(snapshots.get(host));
+            Set<String> required = generatedSources.values().stream().filter(source -> host.equals(source.nestHost()))
+                    .map(GeneratedClassSources.Source::name).collect(java.util.stream.Collectors.toSet());
+            if (node.nestMembers != null && node.nestMembers.containsAll(required)) continue;
+            if (EXISTING.containsKey(host)) throw fail("EARLY_GENERATED_NEST_HOST", host + " requires " + required);
+            // 所有目标应用后补齐 nest 登记，避免目标捕获顺序影响宿主结构。
+            process.invoke(coprocessor, host.replace('/', '.'), node);
+            if (node.nestMembers == null || !node.nestMembers.containsAll(required)) {
+                throw fail("GENERATED_NEST_HOST_NOT_PREPARED", host + " requires " + required);
+            }
+            snapshots.put(host, ClassFiles.write(node));
+        }
     }
 
     private static void discoverSources() throws Exception {
@@ -514,10 +692,6 @@ public final class TypedOverwriteRuntime {
             var input = sourceIndex.inspect(name, net.fabricmc.loader.api.FabricLoader.getInstance().getEnvironmentType());
             if (input.status() == ClassSourceIndex.Status.AVAILABLE) RAW_CLASSES.put(name, input.bytes());
         }
-    }
-
-    private static byte[] readCandidate(String name) throws IOException {
-        return readInput(name);
     }
 
     private static boolean analysisCandidate(String name) {
@@ -554,6 +728,8 @@ public final class TypedOverwriteRuntime {
                 if (checkedVersion == definitionVersion) {
                     result = snapshot;
                     phase = Phase.READY;
+                    GENERATED_CACHE.discard(snapshot.generatedSources().keySet().stream()
+                            .filter(name -> snapshot.afterMixin(name) != null).collect(java.util.stream.Collectors.toSet()));
                     DEFINITION_INPUTS.keySet().removeIf(name -> PARTICIPANTS.contains(name) || !DEPENDENCIES.contains(name));
                     analysisInputs = Map.of();
                     ORIGINALS.clear();
@@ -577,56 +753,60 @@ public final class TypedOverwriteRuntime {
 
     private static byte[] publishedClass(ClassLoader loader, Object[] arguments) {
         if (loader != LOADER || arguments[0] == null) return null;
-        String name = (String) arguments[0];
-        if (phase == Phase.INACTIVE) {
-            checkConfiguration();
-            return checkedReturn(null);
-        }
-        byte[] bytes = (byte[]) arguments[1];
-        if (bytes == null) {
-            if (arguments.length > 2 && arguments[2] instanceof Class<?> type && !type.isArray()) {
-                EXISTING.put(name, type);
-                recordSupport(name, type.getProtectionDomain());
+        try {
+            String name = (String) arguments[0];
+            if (phase == Phase.INACTIVE) {
+                checkConfiguration();
+                return checkedReturn(null);
             }
-            return checkedReturn(null);
-        }
-        if (arguments.length > 2 && arguments[2] instanceof java.security.ProtectionDomain domain) recordSupport(name, domain);
-        checkFailure();
-        if (phase == Phase.READY && result == null) {
+            byte[] bytes = (byte[]) arguments[1];
+            if (bytes == null) {
+                if (arguments.length > 2 && arguments[2] instanceof Class<?> type && !type.isArray()) {
+                    EXISTING.put(name, type);
+                    recordSupport(name, type.getProtectionDomain());
+                }
+                return checkedReturn(null);
+            }
+            if (arguments.length > 2 && arguments[2] instanceof java.security.ProtectionDomain domain) recordSupport(name, domain);
+            checkFailure();
+            RuntimeSnapshot snapshot;
+            synchronized (MONITOR) {
+                checkFailure();
+                snapshot = result;
+                if (snapshot == null) {
+                    DEFINITION_INPUTS.put(name, bytes.clone());
+                    definitionVersion++;
+                    if (protectsDefinition(name, bytes)) {
+                        ClassNode candidate = ClassFiles.read(bytes);
+                        boolean readOnlyShape = (candidate.access & org.objectweb.asm.Opcodes.ACC_INTERFACE) != 0
+                                && candidate.methods.stream().allMatch(method -> method.instructions.size() == 0);
+                        if (!readOnlyShape) throw fail("EARLY_DEFINITION", name);
+                    }
+                    return null;
+                }
+            }
             checkConfiguration();
             checkDefinition(name, loader,
                     arguments.length > 2 && arguments[2] instanceof java.security.ProtectionDomain domain ? domain : null);
-            checkedReturn(null);
-            if (declarationTargets.contains(name)) EXPORTER.export(name, bytes);
-            return checkedReturn(null);
-        }
-        RuntimeSnapshot snapshot;
-        synchronized (MONITOR) {
-            checkFailure();
-            snapshot = result;
-            if (snapshot == null) {
-                DEFINITION_INPUTS.put(name, bytes.clone());
-                definitionVersion++;
-                if (protectsDefinition(name, bytes)) {
-                    ClassNode candidate = ClassFiles.read(bytes);
-                    boolean readOnlyShape = (candidate.access & org.objectweb.asm.Opcodes.ACC_INTERFACE) != 0
-                            && candidate.methods.stream().allMatch(method -> method.instructions.size() == 0);
-                    if (!readOnlyShape) throw fail("EARLY_DEFINITION", name);
+            if (!PARTICIPANTS.contains(name)) {
+                if (!representationBatch) {
+                    byte[] normalized = GeneratedClassSources.normalize(snapshot, name, bytes,
+                            (IMixinTransformer) batchTransformer, TypedOverwriteRuntime::readDependency);
+                    checkBoundary(snapshot, name, normalized);
+                    if (normalized != bytes) EXPORTER.export(name, normalized);
+                    return checkedReturn(normalized == bytes ? null : normalized);
                 }
-                return null;
+                checkBoundary(snapshot, name, bytes);
+                return checkedReturn(null);
             }
+            checkFailure();
+            if (!Arrays.equals(snapshot.afterMixin(name), bytes)) throw fail("POST_MIXIN_INPUT_CHANGED", name);
+            logFine("MixinTA verified definition input " + name);
+            return checkedReturn(snapshot.outputOf(name));
+        } catch (Throwable cause) {
+            retain(cause);
+            throw failureException();
         }
-        checkConfiguration();
-        checkDefinition(name, loader,
-                arguments.length > 2 && arguments[2] instanceof java.security.ProtectionDomain domain ? domain : null);
-        if (!PARTICIPANTS.contains(name)) {
-            checkBoundary(snapshot, name, bytes);
-            return checkedReturn(null);
-        }
-        checkFailure();
-        if (!Arrays.equals(snapshot.afterMixin(name), bytes)) throw fail("POST_MIXIN_INPUT_CHANGED", name);
-        logFine("MixinTA verified definition input " + name);
-        return checkedReturn(snapshot.outputOf(name));
     }
 
     private static void recordSupport(String name, java.security.ProtectionDomain domain) {
@@ -752,6 +932,19 @@ public final class TypedOverwriteRuntime {
             }
             premises.verify(MixinEnvironment.getCurrentEnvironment(), MixinEnvironment.getCurrentEnvironment().getActiveTransformer(),
                     currentSources, currentConfigurations, TypedOverwriteRuntime::fail);
+            try {
+                DISCOVERY.verifyMappings();
+            } catch (RuntimeException changed) {
+                throw fail(new IllegalStateException("TARGET_MAPPING_CHANGED", changed));
+            }
+            if (generatedSealed) {
+                try {
+                    GeneratedClassSources.verify(generatedSources,
+                            GeneratedClassSources.snapshot((IMixinTransformer) batchTransformer), phase == Phase.ANALYZING);
+                } catch (ReflectiveOperationException | RuntimeException cause) {
+                    throw fail(new IllegalStateException("GENERATED_SOURCES_CHANGED", cause));
+                }
+            }
         }
     }
 
@@ -763,11 +956,24 @@ public final class TypedOverwriteRuntime {
         bytes = ORIGINALS.get(name);
         if (bytes != null) return bytes.clone();
         DEPENDENCIES.add(name);
+        Class<?> defined = EXISTING.get(name);
+        boolean localOverwrite = prepared != null && !prepared.hasMigrations()
+                || published != null && published.retiredMethods().isEmpty();
+        if (localOverwrite && defined != null && !VERIFIED_SHAPES.contains(name) && !SUPPORT_CLASSES.contains(name)) {
+            try {
+                bytes = agent.captureDefinition(defined);
+                DefinedClassShape.verify(name, bytes, defined);
+                DEFINITION_INPUTS.put(name, bytes.clone());
+                VERIFIED_SHAPES.add(name);
+                return bytes;
+            } catch (ReflectiveOperationException unavailable) {
+                throw new IOException("Cannot capture defined hierarchy dependency " + name, unavailable);
+            }
+        }
         bytes = DEFINITION_INPUTS.get(name);
         if (bytes != null) return bytes.clone();
         bytes = name.startsWith("java/") || name.startsWith("jdk/")
                 ? ClassByteSource.from(LOADER).read(name) : readInput(name);
-        Class<?> defined = EXISTING.get(name);
         if (defined != null && bytes != null && !VERIFIED_SHAPES.contains(name)) {
             // 支持类已在 bootstrap 预加载，其只读结构仍可供轻量层次索引核对。
             if ((phase == Phase.ANALYZING || phase == Phase.READY) && !SUPPORT_CLASSES.contains(name)) {

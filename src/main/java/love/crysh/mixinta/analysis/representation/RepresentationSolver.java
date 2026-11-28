@@ -112,7 +112,7 @@ final class RepresentationSolver {
         for (var candidate : input.targetCalls()) {
             AnalysisSite site = candidate.site();
             MethodInsnNode call = candidate.call();
-            Migration target = target(call, targets, hierarchy);
+            Migration target = target(site.method(), call, targets, input.inputSymbols, hierarchy);
             if (target == null) continue;
             for (RepresentationMigration declaration : migrations) {
                 if (target.original().equals(declaration.target())) {

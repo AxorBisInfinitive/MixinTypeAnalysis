@@ -1,6 +1,7 @@
 package love.crysh.mixinta.analysis;
 
 import love.crysh.mixinta.analysis.declaration.Migration;
+import love.crysh.mixinta.bytecode.InputSymbols;
 import love.crysh.mixinta.analysis.plan.CallSite;
 import love.crysh.mixinta.bytecode.ClassHierarchy;
 import love.crysh.mixinta.bytecode.MethodReferences;
@@ -29,23 +30,23 @@ final class PrimitiveCallAnalyzer {
     private PrimitiveCallAnalyzer() { }
 
     static void analyzeMethod(MethodKey caller, MethodNode method, Map<MethodKey, Migration> migrations,
-            ClassHierarchy hierarchy, List<CallSite> calls, List<Diagnostic> diagnostics) {
+            InputSymbols inputSymbols, ClassHierarchy hierarchy, List<CallSite> calls, List<Diagnostic> diagnostics) {
         List<CallSite> methodCalls = new ArrayList<>();
         AbstractInsnNode[] instructions = method.instructions.toArray();
         for (int index = 0; index < instructions.length; index++) {
             AbstractInsnNode instruction = instructions[index];
             if (instruction instanceof MethodInsnNode invocation) {
                 Migration migration = findMigration(invocation.owner, invocation.name, invocation.desc,
-                        migrations, hierarchy, caller, index, diagnostics);
+                        invocation.getOpcode(), invocation.itf, migrations, inputSymbols, hierarchy, caller, index, diagnostics);
                 if (migration != null && migration.representations().isEmpty()) {
                     methodCalls.add(new CallSite(caller, index, migration));
                 }
             } else if (instruction instanceof LdcInsnNode constant) {
-                checkConstant(constant.cst, migrations, hierarchy, caller, index, diagnostics);
+                checkConstant(constant.cst, migrations, inputSymbols, hierarchy, caller, index, diagnostics);
             } else if (instruction instanceof InvokeDynamicInsnNode dynamic) {
-                checkConstant(dynamic.bsm, migrations, hierarchy, caller, index, diagnostics);
+                checkConstant(dynamic.bsm, migrations, inputSymbols, hierarchy, caller, index, diagnostics);
                 for (Object argument : dynamic.bsmArgs) {
-                    checkConstant(argument, migrations, hierarchy, caller, index, diagnostics);
+                    checkConstant(argument, migrations, inputSymbols, hierarchy, caller, index, diagnostics);
                 }
             }
         }
@@ -89,25 +90,25 @@ final class PrimitiveCallAnalyzer {
         }
     }
 
-    static void checkConstant(Object constant, Map<MethodKey, Migration> migrations, ClassHierarchy hierarchy,
+    static void checkConstant(Object constant, Map<MethodKey, Migration> migrations, InputSymbols inputSymbols, ClassHierarchy hierarchy,
             MethodKey caller, int instruction, List<Diagnostic> diagnostics) {
         MethodReferences.visitConstant(constant, handle -> {
             Migration migration = findMigration(handle.getOwner(), handle.getName(), handle.getDesc(),
-                    migrations, hierarchy, caller, instruction, diagnostics);
+                    handle.getTag(), handle.isInterface(), migrations, inputSymbols, hierarchy, caller, instruction, diagnostics);
             if (migration != null) {
                 diagnostics.add(problem("METHOD_HANDLE_NOT_IMPLEMENTED", caller, instruction, migration.original().toString()));
             }
         });
     }
 
-    static Migration findMigration(String owner, String name, String descriptor, Map<MethodKey, Migration> migrations,
-            ClassHierarchy hierarchy, MethodKey caller, int instruction, List<Diagnostic> diagnostics) {
+    static Migration findMigration(String owner, String name, String descriptor, int opcode, boolean interfaceOwner, Map<MethodKey, Migration> migrations,
+            InputSymbols inputSymbols, ClassHierarchy hierarchy, MethodKey caller, int instruction, List<Diagnostic> diagnostics) {
         boolean candidate = migrations.keySet().stream().anyMatch(key -> key.name().equals(name) && key.descriptor().equals(descriptor));
         if (!candidate) {
             return null;
         }
         try {
-            MethodKey resolved = hierarchy.resolve(owner, name, descriptor);
+            MethodKey resolved = inputSymbols.select(caller, new MethodKey(owner, name, descriptor), opcode, interfaceOwner, hierarchy);
             return migrations.get(resolved);
         } catch (IllegalArgumentException failure) {
             diagnostics.add(problem("MISSING_HIERARCHY", caller, instruction, failure.getMessage()));

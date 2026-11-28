@@ -6,6 +6,7 @@ import love.crysh.mixinta.analysis.container.ContainerAnalysis;
 import love.crysh.mixinta.analysis.container.ContainerContract;
 import love.crysh.mixinta.analysis.container.StorageSlot;
 import love.crysh.mixinta.analysis.declaration.Migration;
+import love.crysh.mixinta.bytecode.InputSymbols;
 import love.crysh.mixinta.analysis.declaration.RepresentationMigration;
 import love.crysh.mixinta.analysis.declaration.RepresentationRule;
 import love.crysh.mixinta.analysis.plan.RepresentationPlanMerger;
@@ -58,11 +59,16 @@ public final class RepresentationBatch {
 
     public static RepresentationBatchResult analyze(List<RepresentationMigration> declarations, Map<String, ClassNode> classes,
             Map<MethodKey, Migration> targets, ClassHierarchy hierarchy, AnalysisMetrics metrics) {
+        return analyze(declarations, classes, targets, InputSymbols.empty(), hierarchy, metrics);
+    }
+
+    public static RepresentationBatchResult analyze(List<RepresentationMigration> declarations, Map<String, ClassNode> classes,
+            Map<MethodKey, Migration> targets, InputSymbols inputSymbols, ClassHierarchy hierarchy, AnalysisMetrics metrics) {
         List<BatchConflict> conflicts = new ArrayList<>();
         List<Session> sessions = declarations.stream().sorted(Comparator.comparing((RepresentationMigration value) -> value.target().toString())
                 .thenComparingInt(RepresentationMigration::parameter).thenComparing(RepresentationMigration::id))
                 .map(value -> new Session(List.of(value))).toList();
-        var containers = ContainerAnalysis.analyzeAll(classes, targets.keySet(), hierarchy,
+        var containers = ContainerAnalysis.analyzeAll(classes, targets.keySet(), inputSymbols, hierarchy,
                 sessions.stream().map(session -> session.declarations.getFirst().containers()).toList(), metrics);
         ClassHierarchy queries = hierarchy.readOnlyQueries();
         long representationStarted = System.nanoTime();
@@ -74,7 +80,7 @@ public final class RepresentationBatch {
         try {
             try {
                 timed(metrics, AnalysisMetrics.Stage.REPRESENTATION_INPUT, () -> {
-                    containers.forEach((contracts, analysis) -> inputs.put(contracts, new RepresentationInput(analysis, targets.keySet())));
+                    containers.forEach((contracts, analysis) -> inputs.put(contracts, new RepresentationInput(analysis, targets.keySet(), inputSymbols)));
                     return null;
                 });
                 timed(metrics, AnalysisMetrics.Stage.REPRESENTATION_PROPAGATION, () -> {

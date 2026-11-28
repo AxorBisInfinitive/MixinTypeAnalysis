@@ -3,8 +3,11 @@ package love.crysh.mixinta.runtime;
 import love.crysh.mixinta.analysis.TypedOverwriteAnalyzer;
 import love.crysh.mixinta.analysis.declaration.MixinAnnotations;
 import love.crysh.mixinta.analysis.declaration.RepresentationRuleReader;
-import love.crysh.mixinta.bytecode.ClassByteSource;
+import love.crysh.mixinta.analysis.declaration.OverwriteDeclaration;
 import love.crysh.mixinta.bytecode.ClassFiles;
+import love.crysh.mixinta.diagnostic.Diagnostic;
+import love.crysh.mixinta.diagnostic.TypedOverwriteException;
+import love.crysh.mixinta.model.MethodKey;
 
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.ClassNode;
@@ -24,11 +27,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/** 结构登记早于 ClassInfo，目标相关注解投影沿用原生验证与应用节点。 */
+/** 声明登记早于 ClassInfo，验证和应用投影保留其源码身份。 */
 final class MixinDiscovery {
     record Candidate(Object identity, IMixinConfig configuration, String name, byte[] original) { }
 
-    private record Registration(List<String> targets, Map<String, Boolean> nativeMethods) { }
+    private record Registration(List<String> targets, List<OverwriteDeclaration> declarations) { }
+    private record MappingQuery(MethodKey declaration, MethodKey reference) { }
     private record MixinBinding(Object identity, int priority, String name) { }
     private record ConfigurationState(int priority, MixinEnvironment environment, String mixinPackage,
             Map<String, List<MixinBinding>> targets) { }
@@ -63,8 +67,10 @@ final class MixinDiscovery {
     private final Map<IMixinConfig, Boolean> configurations = new IdentityHashMap<>();
     private final List<Candidate> candidates = new ArrayList<>();
     private final Set<String> loadableClasses = new LinkedHashSet<>();
-    private final Map<Object, Map<String, Boolean>> validationModes = new IdentityHashMap<>();
+    private final Map<Object, List<OverwriteDeclaration>> validationModes = new IdentityHashMap<>();
     private final Map<Object, Registration> registrations = new IdentityHashMap<>();
+    private final Map<String, IMixinConfig> mappingConfigurations = new LinkedHashMap<>();
+    private final Map<MappingQuery, MethodKey> mappings = new LinkedHashMap<>();
 
     boolean knows(Object configuration) {
         return configurations.containsKey(configuration);
@@ -101,27 +107,44 @@ final class MixinDiscovery {
         return node;
     }
 
-    void project(Object value, ClassNode node, ClassByteSource source, boolean validating) throws ReflectiveOperationException {
+    void project(Object value, ClassNode node, boolean validating) throws ReflectiveOperationException {
         if (!hasDeclarations(node)) return;
-        IMixinInfo info = (IMixinInfo) value;
         Registration registration = registrations.get(value);
-        List<String> selected = registration == null ? effectiveTargets(value, info.getConfig()) : registration.targets();
-        Map<String, Boolean> methods = new LinkedHashMap<>();
-        node.methods.stream().filter(method -> ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_OVERWRITE) != null)
-                .forEach(method -> methods.put(method.name + method.desc, false));
-        new TypedOverwriteAnalyzer(source).projectDeclarations(node, selected);
-        methods.replaceAll((key, ignored) -> node.methods.stream().anyMatch(method -> (method.name + method.desc).equals(key)
-                && ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.OVERWRITE) != null));
-        if (validating) validationModes.put(value, Map.copyOf(methods));
-        if (registration != null && !registration.nativeMethods().equals(methods)) {
-            throw new IllegalStateException("DECLARATION_PROJECTION_CHANGED " + node.name);
+        List<OverwriteDeclaration> declarations = registration == null ? validationModes.get(value) : registration.declarations();
+        if (declarations == null) declarations = OverwriteDeclaration.read(node);
+        var getClassInfo = value.getClass().getDeclaredMethod("getClassInfo");
+        getClassInfo.setAccessible(true);
+        Object metadata = getClassInfo.invoke(value);
+        var find = metadata.getClass().getMethod("findMethod", String.class, String.class, int.class);
+        find.setAccessible(true);
+        for (OverwriteDeclaration declaration : declarations) {
+            Object member = find.invoke(metadata, declaration.source().name(), declaration.source().descriptor(), 15);
+            if (member == null) throw new IllegalStateException("DECLARATION_METADATA_MISSING " + declaration.source());
+            var originalName = member.getClass().getMethod("getOriginalName");
+            originalName.setAccessible(true);
+            if (!declaration.source().name().equals(originalName.invoke(member))) {
+                throw new IllegalStateException("DECLARATION_SOURCE_IDENTITY_CHANGED " + declaration.source());
+            }
+            var getName = member.getClass().getMethod("getName");
+            getName.setAccessible(true);
+            String currentName = (String) getName.invoke(member);
+            if (!declaration.source().name().equals(currentName) && !declaration.temporaryName().equals(currentName)) {
+                throw new IllegalStateException("DECLARATION_CURRENT_IDENTITY_CHANGED " + declaration.source()
+                        + " actual=" + currentName + " expected=" + declaration.temporaryName());
+            }
+            var rename = member.getClass().getMethod("renameTo", String.class);
+            rename.setAccessible(true);
+            rename.invoke(member, declaration.temporaryName());
         }
+        OverwriteDeclaration.project(node, declarations);
+        if (validating) validationModes.put(value, List.copyOf(declarations));
     }
 
     boolean allowsStatic(Object info, String target, MethodNode method) {
         Registration registration = registrations.get(info);
         return registration != null && registration.targets().contains(target)
-                && Boolean.FALSE.equals(registration.nativeMethods().get(method.name + method.desc));
+                && registration.declarations().stream().anyMatch(declaration -> declaration.temporaryName().equals(method.name)
+                        && declaration.source().descriptor().equals(method.desc));
     }
 
     Bindings bind(ConfigurationSnapshot configurationSnapshot) throws ReflectiveOperationException {
@@ -134,6 +157,7 @@ final class MixinDiscovery {
             if (!active.contains(candidate.configuration())) continue;
             List<String> effective = effectiveTargets(candidate.identity(), candidate.configuration());
             if (effective.isEmpty()) continue;
+            mappingConfigurations.put(candidate.name(), candidate.configuration());
             Method loadable = candidate.identity().getClass().getDeclaredMethod("isLoadable");
             loadable.setAccessible(true);
             if ((boolean) loadable.invoke(candidate.identity())) loadableClasses.add(candidate.name());
@@ -161,20 +185,67 @@ final class MixinDiscovery {
     }
 
     void seal(Map<String, byte[]> prepared, Bindings bindings) {
+        List<Diagnostic> diagnostics = new ArrayList<>();
         for (Candidate candidate : candidates) {
             if (!bindings.mixins().containsKey(candidate.name())) continue;
-            Map<String, Boolean> methods = new LinkedHashMap<>();
+            List<OverwriteDeclaration> declarations = OverwriteDeclaration.read(ClassFiles.read(candidate.original()));
             ClassNode node = ClassFiles.read(prepared.get(candidate.name()));
-            for (MethodNode method : ClassFiles.read(candidate.original()).methods) {
-                if (ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_OVERWRITE) == null) continue;
-                MethodNode projected = ClassFiles.findMethod(node, method.name, method.desc);
-                methods.put(method.name + method.desc,
-                        ClassFiles.annotation(projected.visibleAnnotations, MixinAnnotations.OVERWRITE) != null);
+            for (OverwriteDeclaration declaration : declarations) {
+                if (ClassFiles.findMethod(node, declaration.temporaryName(), declaration.source().descriptor()) == null) {
+                    throw new IllegalStateException("DECLARATION_PROJECTION_CHANGED " + declaration.source());
+                }
             }
-            if (!methods.isEmpty() && !methods.equals(validationModes.get(candidate.identity()))) {
+            if (!declarations.isEmpty() && !declarations.equals(validationModes.get(candidate.identity()))) {
                 throw new IllegalStateException("DECLARATION_VALIDATION_CHANGED " + candidate.name());
             }
-            registrations.put(candidate.identity(), new Registration(bindings.targets().get(candidate.name()), Map.copyOf(methods)));
+            registrations.put(candidate.identity(), new Registration(bindings.targets().get(candidate.name()), declarations));
+            for (MethodNode method : ClassFiles.read(candidate.original()).methods) {
+                var annotation = ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_OVERWRITE);
+                if (annotation == null) continue;
+                try {
+                    org.spongepowered.asm.util.ConstraintParser.parse((String) ClassFiles.value(annotation, "constraints", ""))
+                            .check(candidate.configuration().getEnvironment());
+                } catch (org.spongepowered.asm.util.throwables.ConstraintViolationException violation) {
+                    if (!candidate.configuration().getEnvironment().getOption(MixinEnvironment.Option.IGNORE_CONSTRAINTS)) {
+                        diagnostics.add(new Diagnostic("CONSTRAINT_VIOLATION", new MethodKey(candidate.name(), method.name, method.desc),
+                                -1, -1, violation.getMessage()));
+                    }
+                }
+            }
+        }
+        TypedOverwriteException.throwIfErrors(diagnostics);
+    }
+
+    MethodKey remap(MethodKey declaration, MethodKey reference) {
+        MethodKey mapped = resolveMapping(declaration, reference);
+        MethodKey previous = mappings.putIfAbsent(new MappingQuery(declaration, reference), mapped);
+        if (previous != null && !previous.equals(mapped)) throw new IllegalStateException("TARGET_MAPPING_CHANGED " + declaration);
+        return mapped;
+    }
+
+    void verifyMappings() {
+        for (var entry : mappings.entrySet()) {
+            MappingQuery query = entry.getKey();
+            if (!entry.getValue().equals(resolveMapping(query.declaration(), query.reference()))) {
+                throw new IllegalStateException("TARGET_MAPPING_CHANGED " + query.declaration());
+            }
+        }
+    }
+
+    private MethodKey resolveMapping(MethodKey declaration, MethodKey reference) {
+        IMixinConfig configuration = mappingConfigurations.get(declaration.owner());
+        if (configuration == null) throw new IllegalStateException("MISSING_MAPPING_CONFIGURATION " + declaration);
+        try {
+            var getMapper = configuration.getClass().getDeclaredMethod("getReferenceMapper");
+            getMapper.setAccessible(true);
+            var mapper = (org.spongepowered.asm.mixin.refmap.IReferenceMapper) getMapper.invoke(configuration);
+            String mapped = mapper.remap(declaration.owner(), reference.name() + reference.descriptor());
+            var member = org.spongepowered.asm.mixin.injection.struct.MemberInfo.parse(mapped, null).validate();
+            String owner = member.getOwner() == null ? reference.owner() : member.getOwner();
+            var remappers = configuration.getEnvironment().getRemappers();
+            return new MethodKey(owner, remappers.mapMethodName(owner, member.getName(), member.getDesc()), remappers.mapDesc(member.getDesc()));
+        } catch (ReflectiveOperationException failure) {
+            throw new IllegalArgumentException("Cannot resolve target mapping " + declaration, failure);
         }
     }
 

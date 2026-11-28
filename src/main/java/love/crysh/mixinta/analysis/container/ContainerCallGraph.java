@@ -1,6 +1,7 @@
 package love.crysh.mixinta.analysis.container;
 
 import love.crysh.mixinta.analysis.AnalysisMetrics;
+import love.crysh.mixinta.bytecode.InputSymbols;
 import love.crysh.mixinta.analysis.flow.OriginValue;
 import love.crysh.mixinta.bytecode.ClassFiles;
 import love.crysh.mixinta.bytecode.ClassHierarchy;
@@ -48,6 +49,7 @@ public final class ContainerCallGraph {
     private final Map<ProgramPoint, StorageReferences> unknowns = new LinkedHashMap<>();
     private final Map<String, ClassNode> classes;
     private final ClassHierarchy hierarchy;
+    private final InputSymbols inputSymbols;
     private final ContainerRules containers;
     private final Map<MethodKey, ContainerFlow> flows = new LinkedHashMap<>();
     private final Map<MethodKey, ContainerMethodAnalyzer> analyzers = new LinkedHashMap<>();
@@ -68,8 +70,14 @@ public final class ContainerCallGraph {
 
     ContainerCallGraph(Map<String, ClassNode> classes, List<ContainerFlow> methods, ClassHierarchy hierarchy,
             ContainerRules containers, AnalysisMetrics metrics) {
+        this(classes, methods, InputSymbols.empty(), hierarchy, containers, metrics);
+    }
+
+    ContainerCallGraph(Map<String, ClassNode> classes, List<ContainerFlow> methods, InputSymbols inputSymbols, ClassHierarchy hierarchy,
+            ContainerRules containers, AnalysisMetrics metrics) {
         this.classes = classes;
         this.hierarchy = hierarchy;
+        this.inputSymbols = inputSymbols;
         this.containers = containers;
         this.metrics = metrics;
         long summaryStarted = System.nanoTime();
@@ -399,7 +407,7 @@ public final class ContainerCallGraph {
     private MethodKey declaredTarget(MethodContainerSummary.Call call) {
         if (!classes.containsKey(call.target().owner())) return null;
         try {
-            return hierarchy.resolve(call.target().owner(), call.target().name(), call.target().descriptor());
+            return inputSymbols.effective(inputSymbols.select(call.point().method(), call.target(), call.opcode(), call.interfaceOwner(), hierarchy));
         } catch (IllegalArgumentException missing) {
             return null;
         }

@@ -15,18 +15,46 @@ final class RuntimeSnapshot {
     private final Map<String, byte[]> outputs;
     private final Set<String> modifiedClasses;
     private final Set<MethodKey> retiredMethods;
+    private final Set<MethodKey> finalizedMethods;
+    private final Set<MethodKey> introducedDefaultMethods;
+    private final Map<MethodKey, MethodKey> identities;
+    private final Map<String, GeneratedClassSources.Source> generatedSources;
 
     RuntimeSnapshot(Map<String, byte[]> beforeMixins, Map<String, byte[]> afterMixins,
             Map<String, byte[]> outputs, Set<String> modifiedClasses, Set<MethodKey> retiredMethods) {
+        this(beforeMixins, afterMixins, outputs, modifiedClasses, retiredMethods, Map.of(), Map.of());
+    }
+
+    RuntimeSnapshot(Map<String, byte[]> beforeMixins, Map<String, byte[]> afterMixins,
+            Map<String, byte[]> outputs, Set<String> modifiedClasses, Set<MethodKey> retiredMethods,
+            Map<MethodKey, MethodKey> identities, Map<String, GeneratedClassSources.Source> generatedSources) {
+        this(beforeMixins, afterMixins, outputs, modifiedClasses, retiredMethods, identities, generatedSources, Set.of());
+    }
+
+    RuntimeSnapshot(Map<String, byte[]> beforeMixins, Map<String, byte[]> afterMixins,
+            Map<String, byte[]> outputs, Set<String> modifiedClasses, Set<MethodKey> retiredMethods,
+            Map<MethodKey, MethodKey> identities, Map<String, GeneratedClassSources.Source> generatedSources,
+            Set<MethodKey> finalizedMethods) {
+        this(beforeMixins, afterMixins, outputs, modifiedClasses, retiredMethods, identities, generatedSources, finalizedMethods, Set.of());
+    }
+
+    RuntimeSnapshot(Map<String, byte[]> beforeMixins, Map<String, byte[]> afterMixins,
+            Map<String, byte[]> outputs, Set<String> modifiedClasses, Set<MethodKey> retiredMethods,
+            Map<MethodKey, MethodKey> identities, Map<String, GeneratedClassSources.Source> generatedSources,
+            Set<MethodKey> finalizedMethods, Set<MethodKey> introducedDefaultMethods) {
         Map<String, ClassSnapshot> inputs = new LinkedHashMap<>();
         beforeMixins.forEach((name, bytes) -> {
-            byte[] before = bytes.clone();
+            byte[] before = generatedSources.containsKey(name) ? null : bytes.clone();
             byte[] after = java.util.Objects.requireNonNull(afterMixins.get(name), name);
             inputs.put(name, new ClassSnapshot(before, Arrays.equals(before, after) ? before : after.clone()));
         });
         this.classes = Map.copyOf(inputs);
         this.modifiedClasses = Set.copyOf(modifiedClasses);
         this.retiredMethods = Set.copyOf(retiredMethods);
+        this.finalizedMethods = Set.copyOf(finalizedMethods);
+        this.introducedDefaultMethods = Set.copyOf(introducedDefaultMethods);
+        this.identities = Map.copyOf(identities);
+        this.generatedSources = Map.copyOf(generatedSources);
         Map<String, byte[]> changes = new LinkedHashMap<>();
         for (String name : modifiedClasses) changes.put(name, java.util.Objects.requireNonNull(outputs.get(name), name).clone());
         this.outputs = Map.copyOf(changes);
@@ -34,7 +62,7 @@ final class RuntimeSnapshot {
 
     byte[] beforeMixin(String name) {
         ClassSnapshot input = classes.get(name);
-        return input == null ? null : input.beforeMixin().clone();
+        return input == null || input.beforeMixin() == null ? null : input.beforeMixin().clone();
     }
 
     byte[] afterMixin(String name) {
@@ -49,6 +77,12 @@ final class RuntimeSnapshot {
 
     Set<String> modifiedClasses() { return modifiedClasses; }
     Set<MethodKey> retiredMethods() { return retiredMethods; }
+    Set<MethodKey> finalizedMethods() { return finalizedMethods; }
+    Set<MethodKey> introducedDefaultMethods() { return introducedDefaultMethods; }
+
+    Map<MethodKey, MethodKey> identities() { return identities; }
+
+    Map<String, GeneratedClassSources.Source> generatedSources() { return generatedSources; }
 
     Map<String, byte[]> afterMixins() {
         Map<String, byte[]> result = new LinkedHashMap<>();

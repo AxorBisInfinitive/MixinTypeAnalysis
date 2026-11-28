@@ -57,66 +57,67 @@ class TypedOverwriteAnalyzerTest {
     }
 
     @Test
-    void runtimePreparationKeepsTheDeclaredMemberShape() {
+    void runtimePreparationKeepsAccessAndUsesAStableTemporaryIdentity() {
         var fixture = BytecodeFixtures.fixture(ORIGINAL, TYPED);
-        var runtime = new TypedOverwriteAnalyzer().prepareRuntime(fixture.originals(), fixture.mixins(),
+        var analyzer = new TypedOverwriteAnalyzer();
+        var runtime = analyzer.prepareRuntime(fixture.originals(), fixture.mixins(),
                 Map.of("sample/SubjectMixin", List.of("sample/Subject")));
-        var method = ClassFiles.findMethod(ClassFiles.read(runtime.mixins().get("sample/SubjectMixin")), "div", "(DD)I");
+        var binding = runtime.bindings().getFirst();
+        var method = ClassFiles.findMethod(ClassFiles.read(runtime.mixins().get("sample/SubjectMixin")),
+                binding.staged().name(), "(DD)I");
         assertEquals(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, method.access);
         assertTrue(runtime.hasMigrations());
-        var node = ClassFiles.read(fixture.mixins().get("sample/SubjectMixin"));
-        new TypedOverwriteAnalyzer().projectDeclarations(node, List.of("sample/Subject"));
-        assertEquals(method.access, ClassFiles.findMethod(node, "div", "(DD)I").access);
+        assertTrue(runtime.hasOverwrites());
+        assertEquals("div", binding.declaration().source().name());
+        assertEquals(runtime.bindings(), analyzer.prepareRuntime(fixture.originals(), fixture.mixins(),
+                Map.of("sample/SubjectMixin", List.of("sample/Subject"))).bindings());
     }
 
     @Test
-    void nativeOverwriteDifferencesAreNotReportedAsTaWrites() {
-        var fixture = BytecodeFixtures.fixture(ORIGINAL,
+    void sameDescriptorIsAnExplicitTaWriteWithNoRetiredDescriptor() throws Exception {
+        var fixture = BytecodeFixtures.fixture(ORIGINAL + " public static int run(){return div(10,4);}",
                 "@TypedOverwrite public static int div(int a,int b){ return a-b; }");
         var preparation = fixture.prepare();
         var afterMixins = BytecodeFixtures.mergeForCoreTest(fixture, preparation);
         var plan = preparation.analyze(afterMixins);
-        assertTrue(plan.modifiedClasses().isEmpty());
+        assertEquals(Set.of("sample/Subject"), plan.modifiedClasses());
         assertTrue(plan.retiredMethods().isEmpty());
-        afterMixins.forEach((name, bytes) -> assertArrayEquals(bytes, plan.apply().get(name)));
+        assertEquals(0, plan.callSiteCount());
+        assertTrue(preparation.hasOverwrites());
+        assertTrue(!preparation.hasMigrations());
+        var output = plan.apply();
+        assertEquals(6, invoke(output, "sample.Subject", "run"));
+        var node = ClassFiles.read(output.get("sample/Subject"));
+        assertTrue(node.methods.stream().noneMatch(method -> method.name.startsWith("mixinta$overwrite$")));
+        assertArrayEquals(output.get(node.name), plan.applyChanges().get(node.name));
     }
 
     @Test
-    void convertsSameSignatureToNativeOverwriteWithoutChangingPriorityOrProtection() {
-        var fixture = BytecodeFixtures.fixture("""
-                @org.spongepowered.asm.mixin.Final
-                public static int div(int a, int b) { return a / b; }
-                """, """
+    void retainsSourceAnnotationParametersAndMixinPriority() {
+        var fixture = BytecodeFixtures.fixture(ORIGINAL, """
                 @TypedOverwrite(method = "div(II)I", aliases = {"fallback"}, remap = false, constraints = "FEATURE(1)")
                 public static int div(int a, int b) { return a * b; }
                 """);
         ClassNode mixin = ClassFiles.read(fixture.mixins().get("sample/SubjectMixin"));
-        var metadata = ClassFiles.annotation(mixin.invisibleAnnotations, MixinAnnotations.MIXIN);
-        metadata.values.addAll(List.of("priority", 2000));
+        ClassFiles.annotation(mixin.invisibleAnnotations, MixinAnnotations.MIXIN).values.addAll(List.of("priority", 2000));
         fixture.mixins().put(mixin.name, ClassFiles.write(mixin));
         byte[] original = fixture.originals().get("sample/Subject").clone();
-        PreparedOverwrites preparation = fixture.prepare();
-        ClassNode prepared = ClassFiles.read(preparation.mixins().get(mixin.name));
-        MethodNode method = ClassFiles.findMethod(prepared, "div", "(II)I");
-        AnnotationNode nativeOverwrite = ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.OVERWRITE);
-        assertNotNull(nativeOverwrite);
+        var preparation = fixture.prepare();
+        ClassNode projected = ClassFiles.read(preparation.mixins().get(mixin.name));
+        MethodNode method = ClassFiles.findMethod(projected, preparation.bindings().getFirst().staged().name(), "(II)I");
+        assertNull(ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.OVERWRITE));
         AnnotationNode declaration = ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_OVERWRITE);
-        assertNotNull(declaration);
         assertEquals("div(II)I", ClassFiles.value(declaration, "method", null));
         assertEquals(List.of("fallback"), ClassFiles.value(declaration, "aliases", null));
         assertEquals("FEATURE(1)", ClassFiles.value(declaration, "constraints", null));
-        assertEquals(List.of("fallback"), ClassFiles.value(nativeOverwrite, "aliases", null));
-        assertEquals(false, ClassFiles.value(nativeOverwrite, "remap", true));
-        assertEquals("FEATURE(1)", ClassFiles.value(nativeOverwrite, "constraints", null));
-        assertEquals("absent", ClassFiles.value(nativeOverwrite, "method", "absent"));
-        assertEquals(2000, ClassFiles.value(ClassFiles.annotation(prepared.invisibleAnnotations, MixinAnnotations.MIXIN), "priority", null));
+        assertEquals(false, ClassFiles.value(declaration, "remap", true));
+        assertEquals(2000, ClassFiles.value(ClassFiles.annotation(projected.invisibleAnnotations, MixinAnnotations.MIXIN), "priority", null));
         assertArrayEquals(original, fixture.originals().get("sample/Subject"));
-        assertNotNull(ClassFiles.annotation(ClassFiles.findMethod(ClassFiles.read(original), "div", "(II)I").visibleAnnotations, MixinAnnotations.FINAL));
     }
 
     @Test
-    void leavesCompetingNativeOverwritesToMixin() {
-        Map<String, byte[]> classes = BytecodeFixtures.compile(Map.of(
+    void rejectsCompetingSameDescriptorDeclarations() {
+        var fixture = BytecodeFixtures.split(BytecodeFixtures.compile(Map.of(
                 "sample.Subject", "package sample; public class Subject { " + ORIGINAL + " }",
                 "sample.Low", """
                         package sample;
@@ -133,42 +134,33 @@ class TypedOverwriteAnalyzerTest {
                             @love.crysh.mixinta.anno.TypedOverwrite
                             public static int div(int a, int b) { return 2; }
                         }
-                        """));
-        var fixture = BytecodeFixtures.split(classes);
-        var preparation = fixture.prepare();
-        for (var entry : preparation.mixins().entrySet()) {
-            ClassNode before = ClassFiles.read(fixture.mixins().get(entry.getKey()));
-            ClassNode after = ClassFiles.read(entry.getValue());
-            assertEquals(ClassFiles.value(ClassFiles.annotation(before.invisibleAnnotations, MixinAnnotations.MIXIN), "priority", null),
-                    ClassFiles.value(ClassFiles.annotation(after.invisibleAnnotations, MixinAnnotations.MIXIN), "priority", null));
-            assertNotNull(ClassFiles.annotation(ClassFiles.findMethod(after, "div", "(II)I").visibleAnnotations, MixinAnnotations.OVERWRITE));
-        }
+                        """)));
+        var failure = assertThrows(TypedOverwriteException.class, fixture::prepare);
+        assertTrue(failure.diagnostics().stream().anyMatch(diagnostic -> diagnostic.code().equals("DUPLICATE_TARGET")));
     }
 
     @Test
-    void retainsTheDeclarationAlongsideAnEquivalentNativeOverwrite() {
-        String typed = "@TypedOverwrite(remap = false, constraints = \"FEATURE(1)\") public static int div(int a, int b) { return a * b; }";
-        var fixture = BytecodeFixtures.fixture(ORIGINAL, typed);
-        var nativeFixture = BytecodeFixtures.fixture(ORIGINAL, typed.replace("@TypedOverwrite", "@org.spongepowered.asm.mixin.Overwrite"));
-        byte[] expected = ClassFiles.write(ClassFiles.read(nativeFixture.mixins().get("sample/SubjectMixin")));
-        ClassNode prepared = ClassFiles.read(fixture.prepare().mixins().get("sample/SubjectMixin"));
-        MethodNode method = ClassFiles.findMethod(prepared, "div", "(II)I");
-        assertNotNull(ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_OVERWRITE));
-        new TypedOverwriteAnalyzer().projectDeclarations(prepared, List.of("sample/Subject"));
-        assertEquals(1, method.visibleAnnotations.stream().filter(annotation -> annotation.desc.equals(MixinAnnotations.OVERWRITE)).count());
-        method.visibleAnnotations.removeIf(annotation -> annotation.desc.equals(MixinAnnotations.TYPED_OVERWRITE));
-        assertArrayEquals(expected, ClassFiles.write(prepared));
+    void repeatedPreparationProducesIdenticalProjection() {
+        var fixture = BytecodeFixtures.fixture(ORIGINAL,
+                "@TypedOverwrite public static int div(int a,int b){return a*b;}");
+        var first = fixture.prepare();
+        var second = fixture.prepare();
+        assertArrayEquals(first.mixins().get("sample/SubjectMixin"), second.mixins().get("sample/SubjectMixin"));
+        assertEquals(first.bindings(), second.bindings());
+        assertNull(ClassFiles.annotation(ClassFiles.read(first.mixins().get("sample/SubjectMixin")).methods.stream()
+                .filter(method -> method.name.startsWith("mixinta$overwrite$")).findFirst().orElseThrow().visibleAnnotations,
+                MixinAnnotations.OVERWRITE));
     }
 
     @Test
-    void retainsExplicitPrivateTargetAsNativeAlias() {
-        var fixture = BytecodeFixtures.fixture("private static int div(int a, int b) { return 0; }", """
+    void restoresExplicitPrivateTargetNameAndInternalCalls() throws Exception {
+        var fixture = BytecodeFixtures.fixture("private static int div(int a,int b){return 0;} public static int run(){return div(2,3);}", """
                 @TypedOverwrite(method = "div(II)I")
-                private static int replacement(int a, int b) { return a + b; }
+                private static int replacement(int a,int b){return a == 0 ? b : replacement(a-1,b+1);}
                 """);
-        ClassNode prepared = ClassFiles.read(fixture.prepare().mixins().get("sample/SubjectMixin"));
-        var annotation = ClassFiles.annotation(ClassFiles.findMethod(prepared, "replacement", "(II)I").visibleAnnotations, MixinAnnotations.OVERWRITE);
-        assertEquals(List.of("div"), ClassFiles.value(annotation, "aliases", null));
+        var output = fixture.transform();
+        assertEquals(5, invoke(output, "sample.Subject", "run"));
+        assertNull(ClassFiles.findMethod(ClassFiles.read(output.get("sample/Subject")), "replacement", "(II)I"));
     }
 
     @Test
@@ -466,7 +458,7 @@ class TypedOverwriteAnalyzerTest {
         Map<String, byte[]> before = ClassFiles.snapshot(merged);
         var failure = assertThrows(TypedOverwriteException.class, () -> preparation.analyze(merged));
         assertEquals(2, failure.diagnostics().size());
-        assertTrue(failure.diagnostics().stream().allMatch(diagnostic -> diagnostic.code().equals("ARGUMENT_TYPE_MISMATCH")));
+        assertTrue(failure.diagnostics().stream().allMatch(diagnostic -> diagnostic.code().equals("INVALID_CALLER_BYTECODE")));
         assertEquals(List.of("sample/First", "sample/Second"), failure.diagnostics().stream().map(diagnostic -> diagnostic.method().owner()).toList());
         before.forEach((name, bytes) -> assertArrayEquals(bytes, merged.get(name)));
     }
@@ -527,9 +519,7 @@ class TypedOverwriteAnalyzerTest {
     @Test
     void rejectsFinalMigrationTarget() {
         var fixture = BytecodeFixtures.fixture("@org.spongepowered.asm.mixin.Final " + ORIGINAL, TYPED);
-        var preparation = fixture.prepare();
-        var failure = assertThrows(TypedOverwriteException.class,
-                () -> preparation.analyze(BytecodeFixtures.mergeForCoreTest(fixture, preparation)));
+        var failure = assertThrows(TypedOverwriteException.class, fixture::prepare);
         assertTrue(failure.diagnostics().stream().anyMatch(diagnostic -> diagnostic.code().equals("FINAL_TARGET")));
     }
 
@@ -567,7 +557,7 @@ class TypedOverwriteAnalyzerTest {
         var preparation = fixture.prepare();
         Map<String, byte[]> merged = BytecodeFixtures.mergeForCoreTest(fixture, preparation);
         ClassNode subject = ClassFiles.read(merged.get("sample/Subject"));
-        MethodNode implementation = ClassFiles.findMethod(subject, "div", "(DD)I");
+        MethodNode implementation = ClassFiles.findMethod(subject, preparation.bindings().getFirst().staged().name(), "(DD)I");
         implementation.instructions.clear();
         implementation.localVariables.clear();
         implementation.instructions.add(new InsnNode(Opcodes.ACONST_NULL));

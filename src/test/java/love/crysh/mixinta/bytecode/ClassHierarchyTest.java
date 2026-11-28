@@ -10,6 +10,34 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class ClassHierarchyTest {
     @Test
+    void resolvesOnlyInheritableInterfaceMethodsAndPreservesClassStatics() {
+        var bytes = BytecodeFixtures.compile(Map.of(
+                "sample.Parent", """
+                        package sample; public interface Parent {
+                            static int value(){return 1;} private int hidden(){return 2;}
+                            default int inherited(){return hidden();}
+                        }
+                        """,
+                "sample.Child", "package sample; public interface Child extends Parent {}",
+                "sample.Subject", "package sample; public class Subject implements Child {}",
+                "sample.Base", "package sample; public class Base {public static int value(){return 3;}}",
+                "sample.Derived", "package sample; public class Derived extends Base {}"));
+        var nodes = new java.util.HashMap<String, org.objectweb.asm.tree.ClassNode>();
+        bytes.forEach((name, data) -> nodes.put(name, ClassFiles.read(data)));
+        var hierarchy = new ClassHierarchy(nodes, getClass().getClassLoader()).readOnlyQueries();
+        assertEquals("sample/Parent", hierarchy.resolve("sample/Parent", "value", "()I").owner());
+        assertEquals("sample/Parent", hierarchy.resolve("sample/Parent", "hidden", "()I").owner());
+        for (String owner : java.util.List.of("sample/Child", "sample/Subject")) {
+            assertNull(hierarchy.resolve(owner, "value", "()I"));
+            assertNull(hierarchy.resolve(owner, "hidden", "()I"));
+            assertEquals("sample/Parent", hierarchy.resolve(owner, "inherited", "()I").owner());
+        }
+        assertEquals("java/lang/Object", hierarchy.resolve("sample/Child", "toString", "()Ljava/lang/String;").owner());
+        assertEquals("sample/Base", hierarchy.resolve("sample/Derived", "value", "()I").owner());
+        assertNull(hierarchy.resolve("sample/Derived", "<init>", "(I)V"));
+    }
+
+    @Test
     void readOnlyQueriesCacheCompleteSignaturesNegativeResultsAndDirectionalAssignments() {
         var hierarchy = new ClassHierarchy(Map.of(), getClass().getClassLoader()).readOnlyQueries();
         assertNull(hierarchy.resolve("java/lang/Object", "absent", "()V"));

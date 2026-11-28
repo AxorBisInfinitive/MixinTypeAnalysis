@@ -47,7 +47,7 @@ final class DeclarationProtection {
                 }
             }
         }
-        if (selectors.isEmpty()) return;
+        if (!MixinDiscovery.hasDeclarations(mixin)) return;
         for (String target : MixinDiscovery.targets(mixin)) {
             targets.compute(target, (ignored, previous) -> {
                 Set<Selector> combined = new LinkedHashSet<>(selectors);
@@ -59,7 +59,7 @@ final class DeclarationProtection {
 
     boolean protects(String name, byte[] bytes) {
         if (targets.containsKey(name)) return true;
-        if (targets.isEmpty() || bytes == null) return false;
+        if (targets.values().stream().allMatch(Set::isEmpty) || bytes == null) return false;
         inspections.incrementAndGet();
         boolean[] found = {false};
         MethodVisitor references = new MethodVisitor(Opcodes.ASM9) {

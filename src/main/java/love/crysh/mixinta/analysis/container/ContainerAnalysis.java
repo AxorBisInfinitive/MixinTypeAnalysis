@@ -2,6 +2,7 @@ package love.crysh.mixinta.analysis.container;
 
 import love.crysh.mixinta.analysis.flow.MethodFlow;
 import love.crysh.mixinta.analysis.AnalysisMetrics;
+import love.crysh.mixinta.bytecode.InputSymbols;
 import love.crysh.mixinta.bytecode.ClassHierarchy;
 import love.crysh.mixinta.model.MethodKey;
 
@@ -48,7 +49,14 @@ public final class ContainerAnalysis {
             Set<MethodKey> targets, ClassHierarchy hierarchy,
             java.util.Collection<? extends java.util.Collection<ContainerContract>> contractGroups,
             AnalysisMetrics metrics) {
-        Builder builder = new Builder(classes, targets, hierarchy.readOnlyQueries(), metrics);
+        return analyzeAll(classes, targets, InputSymbols.empty(), hierarchy, contractGroups, metrics);
+    }
+
+    public static Map<Set<ContainerContract>, ContainerAnalysis> analyzeAll(Map<String, ClassNode> classes,
+            Set<MethodKey> targets, InputSymbols inputSymbols, ClassHierarchy hierarchy,
+            java.util.Collection<? extends java.util.Collection<ContainerContract>> contractGroups,
+            AnalysisMetrics metrics) {
+        Builder builder = new Builder(classes, targets, inputSymbols, hierarchy.readOnlyQueries(), metrics);
         Map<Set<ContainerContract>, ContainerAnalysis> completed = new LinkedHashMap<>();
         try {
             contractGroups.stream().map(Set::copyOf).distinct()
@@ -74,12 +82,14 @@ public final class ContainerAnalysis {
         private final ClassHierarchy hierarchy;
         private final Map<MethodKey, MethodFlow> sources = new LinkedHashMap<>();
         private final AnalysisMetrics metrics;
+        private final InputSymbols inputSymbols;
 
-        Builder(Map<String, ClassNode> classes, Set<MethodKey> targets, ClassHierarchy hierarchy, AnalysisMetrics metrics) {
+        Builder(Map<String, ClassNode> classes, Set<MethodKey> targets, InputSymbols inputSymbols, ClassHierarchy hierarchy, AnalysisMetrics metrics) {
             this.classes = classes;
             this.targets = Set.copyOf(targets);
             this.hierarchy = hierarchy;
             this.metrics = metrics;
+            this.inputSymbols = inputSymbols;
         }
 
         private static String groupKey(Set<ContainerContract> contracts) {
@@ -131,7 +141,7 @@ public final class ContainerAnalysis {
                     metrics.add(AnalysisMetrics.Stage.CONTAINER_SUMMARIES, System.nanoTime() - summariesStarted - flowElapsed);
                 }
                 if (failures.isEmpty()) {
-                    graph = new ContainerCallGraph(classes, flows, hierarchy, containers, metrics);
+                    graph = new ContainerCallGraph(classes, flows, inputSymbols, hierarchy, containers, metrics);
                     graph.solve();
                     summaries.putAll(graph.summaries());
                 }

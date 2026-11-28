@@ -17,7 +17,7 @@ class RuntimeAgentHookTest {
         var constructor = RuntimeAgent.class.getDeclaredConstructor();
         constructor.setAccessible(true);
         RuntimeAgent agent = constructor.newInstance();
-        for (String name : new String[] {"MixinInfo", "MixinConfig", "MixinTransformer", "MixinInfo$State", "MixinApplicatorStandard"}) {
+        for (String name : new String[] {"MixinInfo", "MixinConfig", "MixinTransformer", "MixinInfo$State", "MixinApplicatorStandard", "SyntheticClassRegistry", "MixinClassGenerator"}) {
             String internal = "org/spongepowered/asm/mixin/transformer/" + name;
             byte[] input;
             try (var stream = RuntimeAgent.class.getResourceAsStream("/" + internal + ".class")) {
@@ -29,6 +29,10 @@ class RuntimeAgentHookTest {
             StringWriter failures = new StringWriter();
             CheckClassAdapter.verify(new ClassReader(output), false, new PrintWriter(failures));
             assertEquals("", failures.toString(), name);
+            if (name.equals("MixinTransformer") || name.equals("MixinClassGenerator")) {
+                var loader = love.crysh.mixinta.testsupport.BytecodeFixtures.loader(java.util.Map.of(internal, output));
+                loader.loadClass(internal.replace('/', '.')).getDeclaredMethods();
+            }
         }
     }
 }

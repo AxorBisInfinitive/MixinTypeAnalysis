@@ -243,7 +243,7 @@ final class RepresentationValidator {
                 continue;
             }
             if (nullOnly(value) && (arguments[parameter].getSort() == Type.OBJECT || arguments[parameter].getSort() == Type.ARRAY)) continue;
-            Migration target = target(call, targets, hierarchy);
+            Migration target = target(site.method(), call, targets, input.inputSymbols, hierarchy);
             boolean matchingTarget = target != null && target.representations().stream().anyMatch(declaration ->
                     declaration.target().equals(target.original()) && declaration.parameter() == parameterIndex);
             if (matchingTarget || isBox(call) && effectiveValue(call)

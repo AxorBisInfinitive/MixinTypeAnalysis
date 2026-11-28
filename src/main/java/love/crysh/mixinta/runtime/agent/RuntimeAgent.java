@@ -13,6 +13,7 @@ import org.objectweb.asm.tree.LabelNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
+import org.objectweb.asm.tree.TryCatchBlockNode;
 
 import java.lang.instrument.ClassFileTransformer;
 import java.lang.instrument.Instrumentation;
@@ -35,6 +36,8 @@ public final class RuntimeAgent implements ClassFileTransformer {
     private static final String MIXIN_CONFIG = "org/spongepowered/asm/mixin/transformer/MixinConfig";
     private static final String MIXIN_STATE = MIXIN_INFO + "$State";
     private static final String MIXIN_APPLICATOR = "org/spongepowered/asm/mixin/transformer/MixinApplicatorStandard";
+    private static final String SYNTHETIC_REGISTRY = "org/spongepowered/asm/mixin/transformer/SyntheticClassRegistry";
+    private static final String MIXIN_GENERATOR = "org/spongepowered/asm/mixin/transformer/MixinClassGenerator";
     private record Callbacks(UnaryOperator<Object> preparation,
             BiFunction<ClassLoader, Object[], byte[]> publication, BiFunction<Object[], byte[], byte[]> cache) { }
 
@@ -45,6 +48,8 @@ public final class RuntimeAgent implements ClassFileTransformer {
     private static volatile boolean applicationHooked;
     private static volatile boolean validationHooked;
     private static volatile boolean visibilityHooked;
+    private static volatile boolean registryHooked;
+    private static volatile boolean generationHooked;
     private static Instrumentation instrumentation;
     private static Throwable installationFailure;
     private static final Object CAPTURE_MONITOR = new Object();
@@ -76,7 +81,11 @@ public final class RuntimeAgent implements ClassFileTransformer {
                     RuntimeAgent.class.getClassLoader()));
             instrumentation.retransformClasses(Class.forName(MIXIN_APPLICATOR.replace('/', '.'), false,
                     RuntimeAgent.class.getClassLoader()));
-            if (!hooked || !cacheHooked || !configurationHooked || !applicationHooked || !validationHooked || !visibilityHooked) {
+            instrumentation.retransformClasses(Class.forName(SYNTHETIC_REGISTRY.replace('/', '.'), false,
+                    RuntimeAgent.class.getClassLoader()));
+            instrumentation.retransformClasses(Class.forName(MIXIN_GENERATOR.replace('/', '.'), false,
+                    RuntimeAgent.class.getClassLoader()));
+            if (!hooked || !cacheHooked || !configurationHooked || !applicationHooked || !validationHooked || !visibilityHooked || !registryHooked || !generationHooked) {
                 throw new IllegalStateException("Unsupported MixinInfo or MixinTransformer implementation");
             }
         } catch (Exception | Error failure) {
@@ -91,7 +100,7 @@ public final class RuntimeAgent implements ClassFileTransformer {
                 Objects.requireNonNull(cached));
         synchronized (RuntimeAgent.class) {
             if (!hooked || !cacheHooked || !configurationHooked || !applicationHooked || !validationHooked
-                    || !visibilityHooked || callbacks != null) {
+                    || !visibilityHooked || !registryHooked || !generationHooked || callbacks != null) {
                 throw new IllegalStateException("MixinTA agent is unavailable or already connected");
             }
             callbacks = installed;
@@ -143,9 +152,41 @@ public final class RuntimeAgent implements ClassFileTransformer {
         return current != null && Boolean.TRUE.equals(current.preparation().apply(new Object[] {"static", context, method}));
     }
 
+    public static void registering(Object registry, Object info) {
+        Callbacks current = callbacks;
+        if (current != null) current.preparation().apply(new Object[] {"generated", registry, info});
+    }
+
     public static byte[] cached(Object transformer, String name, byte[] bytes) {
         Callbacks current = callbacks;
         return current == null ? null : current.cache().apply(new Object[] {transformer, name}, bytes);
+    }
+
+    public static boolean generation(Object generator, Object environment, String name, Object node, boolean complete) {
+        Callbacks current = callbacks;
+        return current != null && name != null && Boolean.TRUE.equals(current.preparation().apply(
+                new Object[] {"generation", generator, environment, name, node, complete}));
+    }
+
+    public static void generated(boolean success, Object generator, Object environment, String name, Object node) {
+        if (name == null) return;
+        if (success) generation(generator, environment, name, node, true);
+        else {
+            Callbacks current = callbacks;
+            if (current != null) current.preparation().apply(new Object[] {"generation-missing", generator, environment, name});
+        }
+    }
+
+    public static void generationFailed(Object generator, Object environment, String name, Throwable failure) {
+        Callbacks current = callbacks;
+        if (current != null && name != null) current.preparation().apply(new Object[] {"generation-failed", generator, environment, name, failure});
+    }
+
+    public static byte[] generatedBytes(byte[] bytes, Object transformer, Object environment, String name) {
+        Callbacks current = callbacks;
+        if (current == null || name == null) return bytes;
+        byte[] cached = current.cache().apply(new Object[] {transformer, name, "generation", environment}, bytes);
+        return cached == null ? bytes : cached;
     }
 
     @Override
@@ -163,6 +204,8 @@ public final class RuntimeAgent implements ClassFileTransformer {
         }
         if (loader == RuntimeAgent.class.getClassLoader() && MIXIN_STATE.equals(name)) return hookValidation(bytes);
         if (loader == RuntimeAgent.class.getClassLoader() && MIXIN_APPLICATOR.equals(name)) return hookVisibility(bytes);
+        if (loader == RuntimeAgent.class.getClassLoader() && SYNTHETIC_REGISTRY.equals(name)) return hookRegistry(bytes);
+        if (loader == RuntimeAgent.class.getClassLoader() && MIXIN_GENERATOR.equals(name)) return hookGeneration(bytes);
         if (loader == RuntimeAgent.class.getClassLoader() && MIXIN_INFO.equals(name)) {
             ClassNode node = new ClassNode();
             new ClassReader(bytes).accept(node, ClassReader.EXPAND_FRAMES);
@@ -235,9 +278,43 @@ public final class RuntimeAgent implements ClassFileTransformer {
 
     private byte[] hookCache(byte[] bytes) {
         ClassNode node = new ClassNode();
-        new ClassReader(bytes).accept(node, 0);
+        new ClassReader(bytes).accept(node, ClassReader.EXPAND_FRAMES);
         int hooks = 0;
         for (var method : node.methods) {
+            if (method.name.equals("generateClass") && method.desc.equals(
+                    "(Lorg/spongepowered/asm/mixin/MixinEnvironment;Ljava/lang/String;)[B")) {
+                String agentName = RuntimeAgent.class.getName().replace('.', '/');
+                String descriptor = "([BLjava/lang/Object;Ljava/lang/Object;Ljava/lang/String;)[B";
+                for (var instruction : method.instructions.toArray()) {
+                    if (instruction instanceof FrameNode frame) {
+                        preserveParameters(frame, MIXIN_TRANSFORMER, "org/spongepowered/asm/mixin/MixinEnvironment", "java/lang/String");
+                    }
+                    if (instruction.getOpcode() != Opcodes.ARETURN) continue;
+                    InsnList output = new InsnList();
+                    output.add(new VarInsnNode(Opcodes.ALOAD, 0));
+                    output.add(new VarInsnNode(Opcodes.ALOAD, 1));
+                    output.add(new VarInsnNode(Opcodes.ALOAD, 2));
+                    output.add(new MethodInsnNode(Opcodes.INVOKESTATIC, agentName, "generatedBytes", descriptor, false));
+                    method.instructions.insertBefore(instruction, output);
+                }
+                LabelNode original = new LabelNode();
+                InsnList entry = new InsnList();
+                entry.add(new InsnNode(Opcodes.ACONST_NULL));
+                entry.add(new VarInsnNode(Opcodes.ALOAD, 0));
+                entry.add(new VarInsnNode(Opcodes.ALOAD, 1));
+                entry.add(new VarInsnNode(Opcodes.ALOAD, 2));
+                entry.add(new MethodInsnNode(Opcodes.INVOKESTATIC, agentName, "generatedBytes", descriptor, false));
+                entry.add(new InsnNode(Opcodes.DUP));
+                entry.add(new JumpInsnNode(Opcodes.IFNULL, original));
+                entry.add(new InsnNode(Opcodes.ARETURN));
+                entry.add(original);
+                entry.add(new FrameNode(Opcodes.F_NEW, 3, new Object[] {MIXIN_TRANSFORMER,
+                        "org/spongepowered/asm/mixin/MixinEnvironment", "java/lang/String"}, 1, new Object[] {"[B"}));
+                entry.add(new InsnNode(Opcodes.POP));
+                method.instructions.insert(entry);
+                method.maxStack += 4;
+                hooks++;
+            }
             if (method.name.equals("transformClassBytes")
                     && method.desc.equals("(Ljava/lang/String;Ljava/lang/String;[B)[B")) {
                 LabelNode original = new LabelNode();
@@ -251,20 +328,89 @@ public final class RuntimeAgent implements ClassFileTransformer {
                 entry.add(new JumpInsnNode(Opcodes.IFNULL, original));
                 entry.add(new InsnNode(Opcodes.ARETURN));
                 entry.add(original);
-                entry.add(new FrameNode(Opcodes.F_SAME1, 0, null, 1, new Object[] {"[B"}));
+                entry.add(new FrameNode(Opcodes.F_NEW, 4, new Object[] {MIXIN_TRANSFORMER,
+                        "java/lang/String", "java/lang/String", "[B"}, 1, new Object[] {"[B"}));
                 entry.add(new InsnNode(Opcodes.POP));
                 method.instructions.insert(entry);
                 method.maxStack = Math.max(method.maxStack, 3);
                 hooks++;
             }
         }
-        if (hooks != 1) {
+        if (hooks != 2) {
             return null;
         }
         ClassWriter writer = new ClassWriter(0);
         node.accept(writer);
         cacheHooked = true;
         return writer.toByteArray();
+    }
+
+    private byte[] hookGeneration(byte[] bytes) {
+        ClassNode node = new ClassNode();
+        new ClassReader(bytes).accept(node, ClassReader.EXPAND_FRAMES);
+        int hooks = 0;
+        String agentName = RuntimeAgent.class.getName().replace('.', '/');
+        for (var method : node.methods) {
+            if (!method.name.equals("generateClass") || !method.desc.equals(
+                    "(Lorg/spongepowered/asm/mixin/MixinEnvironment;Ljava/lang/String;Lorg/objectweb/asm/tree/ClassNode;)Z")) continue;
+            for (var instruction : method.instructions.toArray()) {
+                if (instruction instanceof FrameNode frame) {
+                    preserveParameters(frame, MIXIN_GENERATOR, "org/spongepowered/asm/mixin/MixinEnvironment",
+                            "java/lang/String", "org/objectweb/asm/tree/ClassNode");
+                }
+                if (instruction.getOpcode() != Opcodes.IRETURN) continue;
+                InsnList output = new InsnList();
+                output.add(new InsnNode(Opcodes.DUP));
+                for (int local = 0; local < 4; local++) output.add(new VarInsnNode(Opcodes.ALOAD, local));
+                output.add(new MethodInsnNode(Opcodes.INVOKESTATIC, agentName, "generated",
+                        "(ZLjava/lang/Object;Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Object;)V", false));
+                method.instructions.insertBefore(instruction, output);
+            }
+            LabelNode start = new LabelNode();
+            LabelNode end = new LabelNode();
+            LabelNode handler = new LabelNode();
+            InsnList entry = new InsnList();
+            for (int local = 0; local < 4; local++) entry.add(new VarInsnNode(Opcodes.ALOAD, local));
+            entry.add(new InsnNode(Opcodes.ICONST_0));
+            entry.add(new MethodInsnNode(Opcodes.INVOKESTATIC, agentName, "generation",
+                    "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Object;Z)Z", false));
+            entry.add(new JumpInsnNode(Opcodes.IFEQ, start));
+            entry.add(new InsnNode(Opcodes.ICONST_1));
+            entry.add(new InsnNode(Opcodes.IRETURN));
+            entry.add(start);
+            entry.add(new FrameNode(Opcodes.F_NEW, 4, new Object[] {MIXIN_GENERATOR,
+                    "org/spongepowered/asm/mixin/MixinEnvironment", "java/lang/String", "org/objectweb/asm/tree/ClassNode"}, 0, null));
+            method.instructions.insert(entry);
+            method.instructions.add(end);
+            method.instructions.add(handler);
+            method.instructions.add(new FrameNode(Opcodes.F_NEW, 4, new Object[] {MIXIN_GENERATOR,
+                    "org/spongepowered/asm/mixin/MixinEnvironment", "java/lang/String", "org/objectweb/asm/tree/ClassNode"},
+                    1, new Object[] {"java/lang/Throwable"}));
+            int failure = method.maxLocals++;
+            method.instructions.add(new VarInsnNode(Opcodes.ASTORE, failure));
+            for (int local = 0; local < 3; local++) method.instructions.add(new VarInsnNode(Opcodes.ALOAD, local));
+            method.instructions.add(new VarInsnNode(Opcodes.ALOAD, failure));
+            method.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC, agentName, "generationFailed",
+                    "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Throwable;)V", false));
+            method.instructions.add(new VarInsnNode(Opcodes.ALOAD, failure));
+            method.instructions.add(new InsnNode(Opcodes.ATHROW));
+            method.tryCatchBlocks.add(new TryCatchBlockNode(start, end, handler, "java/lang/Throwable"));
+            method.maxStack += 6;
+            hooks++;
+        }
+        if (hooks != 1) return null;
+        ClassWriter writer = new ClassWriter(0);
+        node.accept(writer);
+        generationHooked = true;
+        return writer.toByteArray();
+    }
+
+    /** 出口回调读取参数，原始返回分支中被裁掉的参数帧必须继续有效。 */
+    private static void preserveParameters(FrameNode frame, String... types) {
+        for (int index = 0; index < types.length; index++) {
+            if (frame.local.size() <= index) frame.local.add(types[index]);
+            else frame.local.set(index, types[index]);
+        }
     }
 
     private byte[] hookConfiguration(byte[] bytes) {
@@ -339,6 +485,28 @@ public final class RuntimeAgent implements ClassFileTransformer {
         ClassWriter writer = new ClassWriter(0);
         node.accept(writer);
         visibilityHooked = true;
+        return writer.toByteArray();
+    }
+
+    private byte[] hookRegistry(byte[] bytes) {
+        ClassNode node = new ClassNode();
+        new ClassReader(bytes).accept(node, 0);
+        int hooks = 0;
+        for (var method : node.methods) {
+            if (!method.name.equals("registerSyntheticClass") || !method.desc.equals("(Lorg/spongepowered/asm/service/ISyntheticClassInfo;)V")) continue;
+            InsnList entry = new InsnList();
+            entry.add(new VarInsnNode(Opcodes.ALOAD, 0));
+            entry.add(new VarInsnNode(Opcodes.ALOAD, 1));
+            entry.add(new MethodInsnNode(Opcodes.INVOKESTATIC, RuntimeAgent.class.getName().replace('.', '/'),
+                    "registering", "(Ljava/lang/Object;Ljava/lang/Object;)V", false));
+            method.instructions.insert(entry);
+            method.maxStack = Math.max(method.maxStack, 2);
+            hooks++;
+        }
+        if (hooks != 1) return null;
+        ClassWriter writer = new ClassWriter(0);
+        node.accept(writer);
+        registryHooked = true;
         return writer.toByteArray();
     }
 }

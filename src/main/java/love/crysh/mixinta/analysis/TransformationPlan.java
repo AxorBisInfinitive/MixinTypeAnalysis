@@ -4,10 +4,15 @@ import love.crysh.mixinta.analysis.declaration.Migration;
 import love.crysh.mixinta.analysis.plan.CallSite;
 import love.crysh.mixinta.analysis.plan.RepresentationPlan;
 import love.crysh.mixinta.analysis.plan.RepresentationPlanApplier;
+import love.crysh.mixinta.analysis.plan.MethodOverwritePlan;
 import love.crysh.mixinta.bytecode.ClassByteSource;
 import love.crysh.mixinta.bytecode.ClassFiles;
 import love.crysh.mixinta.bytecode.ClassHierarchy;
 import love.crysh.mixinta.bytecode.PrimitiveConversions;
+import love.crysh.mixinta.bytecode.MethodReferences;
+import love.crysh.mixinta.bytecode.InputSymbols;
+import love.crysh.mixinta.bytecode.MethodLinkage;
+import love.crysh.mixinta.bytecode.BytecodeVerifier;
 import love.crysh.mixinta.diagnostic.Diagnostic;
 import love.crysh.mixinta.diagnostic.TypedOverwriteException;
 import love.crysh.mixinta.model.MethodKey;
@@ -38,19 +43,27 @@ import java.util.Set;
  * 所有输出通过栈帧计算和验证后才返回，失败时原始输入和计划均保持可复用。
  */
 public final class TransformationPlan {
+    private record InvocationBinding(MethodKey caller, int instruction, String inputOwner) { }
     private final Map<String, byte[]> classes;
     private final List<Migration> migrations;
     private final List<CallSite> calls;
     private final List<RepresentationPlan> representationPlans;
     private final ClassByteSource resources;
+    private final Set<String> overwriteClasses;
+    private final Set<MethodKey> temporaryMethods;
+    private final MethodOverwritePlan methodOverwrites;
 
     TransformationPlan(Map<String, byte[]> classes, List<Migration> migrations, List<CallSite> calls,
-            List<RepresentationPlan> representationPlans, ClassByteSource resources) {
+            List<RepresentationPlan> representationPlans, MethodOverwritePlan methodOverwrites, Set<String> overwriteClasses,
+            ClassByteSource resources) {
         this.classes = ClassFiles.snapshot(classes);
         this.migrations = List.copyOf(migrations);
         this.calls = List.copyOf(calls);
         this.representationPlans = List.copyOf(representationPlans);
         this.resources = resources;
+        this.overwriteClasses = Set.copyOf(overwriteClasses);
+        this.temporaryMethods = methodOverwrites.temporaryMethods();
+        this.methodOverwrites = methodOverwrites;
     }
 
     public int callSiteCount() {
@@ -59,7 +72,7 @@ public final class TransformationPlan {
 
     /** 返回 TA 的实际写入类，包含调用方和生成规则转发方法的归属类。 */
     public Set<String> modifiedClasses() {
-        Set<String> modified = new HashSet<>();
+        Set<String> modified = new HashSet<>(overwriteClasses);
         migrations.forEach(value -> modified.add(value.original().owner()));
         calls.forEach(value -> modified.add(value.caller().owner()));
         for (RepresentationPlan plan : representationPlans) {
@@ -88,14 +101,19 @@ public final class TransformationPlan {
     private Map<String, byte[]> apply(boolean sparse) {
         List<Diagnostic> diagnostics = new ArrayList<>();
         Map<String, ClassNode> nodes = AnalysisClassReader.readAll(classes, diagnostics);
+        TypedOverwriteException.throwIfErrors(diagnostics);
+        methodOverwrites.apply(nodes, resources);
         Map<MethodKey, AbstractInsnNode[]> originalInstructions = new HashMap<>();
         Map<MethodKey, Integer> temporaryBases = new HashMap<>();
         Set<String> modified = modifiedClasses();
         Map<MethodKey, AbstractInsnNode[]> representationInstructions = new HashMap<>();
+        Map<MethodInsnNode, InvocationBinding> invocationBindings = new java.util.LinkedHashMap<>();
         for (CallSite call : calls) {
             MethodKey key = call.caller();
             MethodNode method = ClassFiles.findMethod(nodes.get(key.owner()), key.name(), key.descriptor());
             originalInstructions.computeIfAbsent(key, ignored -> method.instructions.toArray());
+            MethodInsnNode invocation = (MethodInsnNode) originalInstructions.get(key)[call.instruction()];
+            invocationBindings.put(invocation, new InvocationBinding(key, call.instruction(), invocation.owner));
         }
         for (RepresentationPlan plan : representationPlans) {
             for (RepresentationPlan.Edit edit : plan.edits()) {
@@ -107,6 +125,8 @@ public final class TransformationPlan {
                 MethodKey key = argument.location().method();
                 MethodNode method = ClassFiles.findMethod(nodes.get(key.owner()), key.name(), key.descriptor());
                 representationInstructions.putIfAbsent(key, method.instructions.toArray());
+                MethodInsnNode invocation = (MethodInsnNode) representationInstructions.get(key)[argument.location().instruction()];
+                invocationBindings.putIfAbsent(invocation, new InvocationBinding(key, argument.location().instruction(), invocation.owner));
             }
         }
         for (RepresentationPlan plan : representationPlans) {
@@ -122,32 +142,56 @@ public final class TransformationPlan {
             int temporaryBase = temporaryBases.computeIfAbsent(key, ignored -> method.maxLocals);
             adaptCall(method, (MethodInsnNode) instructions[call.instruction()], call.migration(), temporaryBase);
         }
-        for (Migration migration : migrations) {
-            MethodKey original = migration.original();
-            MethodKey implementation = migration.implementation();
-            ClassNode owner = nodes.get(original.owner());
-            owner.methods.remove(ClassFiles.findMethod(owner, original.name(), original.descriptor()));
-            MethodNode replacement = ClassFiles.findMethod(owner, implementation.name(), implementation.descriptor());
-            replacement.access = migration.access();
-        }
-
         ClassHierarchy hierarchy = new ClassHierarchy(nodes, resources);
+        Set<MethodKey> targets = methodOverwrites.replacementMethods();
+        for (var entry : invocationBindings.entrySet()) {
+            MethodInsnNode call = entry.getKey();
+            InvocationBinding binding = entry.getValue();
+            MethodKey symbol = new MethodKey(call.owner, call.name, call.desc);
+            if (!targets.contains(symbol)) continue;
+            try {
+                call.itf = (hierarchy.get(call.owner).access & Opcodes.ACC_INTERFACE) != 0;
+                var reference = new MethodReferences.Reference(binding.instruction(), "call", symbol, call.getOpcode(), call.itf);
+                call.owner = MethodLinkage.migrationOwner(binding.caller(), reference, binding.inputOwner(), hierarchy);
+                MethodKey selected = hierarchy.selectInvocation(binding.caller(), new MethodKey(call.owner, call.name, call.desc), call.getOpcode());
+                if (!symbol.equals(selected)) {
+                    diagnostics.add(new Diagnostic("INVALID_INVOCATION_FORM", binding.caller(), binding.instruction(), -1,
+                            "Migrated invocation selects " + selected + " instead of frozen target " + symbol));
+                }
+            } catch (IllegalArgumentException failure) {
+                diagnostics.add(new Diagnostic("MISSING_HIERARCHY", binding.caller(), binding.instruction(), -1, failure.getMessage()));
+            }
+        }
+        for (String name : modified) {
+            for (MethodNode method : nodes.get(name).methods) {
+                for (AbstractInsnNode instruction : method.instructions) {
+                    if (instruction instanceof MethodInsnNode call && call.getOpcode() == Opcodes.INVOKESTATIC
+                            && nodes.containsKey(call.owner)) {
+                        call.itf = (nodes.get(call.owner).access & Opcodes.ACC_INTERFACE) != 0;
+                    }
+                }
+            }
+        }
+        InputSymbols.validateOutputForms(nodes, targets, hierarchy, diagnostics);
+        InputSymbols.validateTemporaryReferences(nodes, temporaryMethods, hierarchy, diagnostics);
+        TypedOverwriteException.throwIfErrors(diagnostics);
         Map<String, byte[]> output = sparse ? new java.util.LinkedHashMap<>() : ClassFiles.snapshot(classes);
         for (String name : modified.stream().sorted().toList()) {
             try {
-                for (MethodNode method : nodes.get(name).methods) {
-                    for (AbstractInsnNode instruction : method.instructions) {
-                        if (instruction instanceof MethodInsnNode call && call.getOpcode() == Opcodes.INVOKESTATIC
-                                && nodes.containsKey(call.owner)) {
-                            call.itf = (nodes.get(call.owner).access & Opcodes.ACC_INTERFACE) != 0;
-                        }
-                    }
-                }
                 ClassWriter writer = hierarchy.writer();
                 nodes.get(name).accept(writer);
                 byte[] bytes = writer.toByteArray();
+                for (String problem : BytecodeVerifier.verify(bytes, hierarchy)) {
+                    diagnostics.add(new Diagnostic("OUTPUT_VERIFICATION_FAILED", null, -1, -1, name + " " + problem));
+                }
                 ClassNode verified = ClassFiles.read(bytes);
                 for (MethodNode method : verified.methods) {
+                    MethodKey key = new MethodKey(name, method.name, method.desc);
+                    if (temporaryMethods.contains(key)) diagnostics.add(new Diagnostic("TEMPORARY_METHOD_REMAINS", key, -1, -1, key.toString()));
+                    MethodReferences.visit(method, (instruction, reference) -> {
+                        if (temporaryMethods.contains(reference)) diagnostics.add(new Diagnostic("TEMPORARY_REFERENCE_REMAINS",
+                                key, instruction, -1, reference.toString()));
+                    });
                     if ((method.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) == 0) {
                         new Analyzer<>(new BasicVerifier()).analyze(name, method);
                     }
@@ -182,6 +226,7 @@ public final class TransformationPlan {
         }
         method.instructions.insertBefore(invocation, conversion);
         invocation.owner = migration.original().owner();
+        invocation.name = migration.implementation().name();
         invocation.desc = migration.implementation().descriptor();
         method.maxLocals = Math.max(method.maxLocals, nextLocal);
     }

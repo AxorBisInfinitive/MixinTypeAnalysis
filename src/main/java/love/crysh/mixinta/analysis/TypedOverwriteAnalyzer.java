@@ -1,6 +1,8 @@
 package love.crysh.mixinta.analysis;
 
 import love.crysh.mixinta.analysis.declaration.Migration;
+import love.crysh.mixinta.analysis.declaration.OverwriteBinding;
+import love.crysh.mixinta.analysis.declaration.OverwriteDeclaration;
 import love.crysh.mixinta.analysis.declaration.MixinAnnotations;
 import love.crysh.mixinta.analysis.declaration.RepresentationMigration;
 import love.crysh.mixinta.analysis.declaration.RepresentationRuleReader;
@@ -25,6 +27,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BiFunction;
 
 /**
  * 一个分析批次对应一个 ClassLoader 的固定类集合。
@@ -57,26 +60,34 @@ public final class TypedOverwriteAnalyzer {
     /** effectiveTargets 使用运行时已经完成筛选的目标，独立分析传入 null 时读取注解。 */
     public PreparedOverwrites prepare(Map<String, byte[]> originals, Map<String, byte[]> mixinClasses,
             Map<String, List<String>> effectiveTargets) {
-        return prepare(originals, mixinClasses, effectiveTargets, true);
+        return prepare(originals, mixinClasses, effectiveTargets, true, (declaration, reference) -> reference);
     }
 
     /** 运行时通过已登记的方法适配 Mixin 检查，准备节点保留原始访问属性。 */
     public PreparedOverwrites prepareRuntime(Map<String, byte[]> originals, Map<String, byte[]> mixinClasses,
             Map<String, List<String>> effectiveTargets) {
-        return prepare(originals, mixinClasses, effectiveTargets, false);
+        return prepareRuntime(originals, mixinClasses, effectiveTargets, (declaration, reference) -> reference);
+    }
+
+    public PreparedOverwrites prepareRuntime(Map<String, byte[]> originals, Map<String, byte[]> mixinClasses,
+            Map<String, List<String>> effectiveTargets, BiFunction<MethodKey, MethodKey, MethodKey> mappings) {
+        return prepare(originals, mixinClasses, effectiveTargets, false, mappings);
     }
 
     private PreparedOverwrites prepare(Map<String, byte[]> originals, Map<String, byte[]> mixinClasses,
-            Map<String, List<String>> effectiveTargets, boolean syntheticImplementations) {
+            Map<String, List<String>> effectiveTargets, boolean syntheticImplementations,
+            BiFunction<MethodKey, MethodKey, MethodKey> mappings) {
         Map<String, byte[]> originalSnapshot = ClassFiles.snapshot(originals);
         List<Diagnostic> diagnostics = new ArrayList<>();
         Map<String, ClassNode> targets = AnalysisClassReader.readAll(originalSnapshot, diagnostics);
         Map<String, ClassNode> mixins = AnalysisClassReader.readAll(ClassFiles.snapshot(mixinClasses), diagnostics);
         ClassHierarchy hierarchy = new ClassHierarchy(targets, resources);
         List<Migration> migrations = new ArrayList<>();
+        List<OverwriteBinding> bindings = new ArrayList<>();
         Set<MethodKey> claimed = new HashSet<>();
         Set<MethodKey> implementations = new HashSet<>();
         for (ClassNode mixin : mixins.values()) {
+            List<OverwriteDeclaration> declarations = OverwriteDeclaration.read(mixin);
             AnnotationNode mixinAnnotation = ClassFiles.annotation(mixin.invisibleAnnotations, MixinAnnotations.MIXIN);
             if (mixinAnnotation == null) {
                 mixinAnnotation = ClassFiles.annotation(mixin.visibleAnnotations, MixinAnnotations.MIXIN);
@@ -93,103 +104,94 @@ public final class TypedOverwriteAnalyzer {
                     diagnostics.add(problem("MISSING_MIXIN_TARGET", location, "@Mixin must declare a target"));
                     continue;
                 }
-                if (ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.OVERWRITE) != null) {
-                    diagnostics.add(problem("CONFLICTING_ANNOTATIONS", location, "@TypedOverwrite and @Overwrite are both present"));
+                boolean conflicting = method.visibleAnnotations.stream().anyMatch(value ->
+                        value.desc.equals(MixinAnnotations.OVERWRITE) || value.desc.equals("Lorg/spongepowered/asm/mixin/Shadow;")
+                        || value.desc.equals("Lorg/spongepowered/asm/mixin/Unique;")
+                        || value.desc.startsWith("Lorg/spongepowered/asm/mixin/injection/"));
+                if (conflicting) {
+                    diagnostics.add(problem("CONFLICTING_ANNOTATIONS", location, "@TypedOverwrite has a conflicting Mixin declaration"));
                     continue;
                 }
-                boolean nativeOverwrite = true;
-                List<String> nativeAliases = new ArrayList<>();
+                OverwriteDeclaration declaration = declarations.stream().filter(value -> value.source().equals(location)).findFirst().orElseThrow();
+                try {
+                    org.spongepowered.asm.util.ConstraintParser.parse((String) ClassFiles.value(annotation, "constraints", ""));
+                } catch (RuntimeException invalid) {
+                    diagnostics.add(problem("INVALID_CONSTRAINT", location, invalid.getMessage()));
+                }
+                if (method.name.startsWith(OverwriteDeclaration.PREFIX)
+                        || ClassFiles.findMethod(mixin, declaration.temporaryName(), method.desc) != null) {
+                    diagnostics.add(problem("TEMPORARY_NAME_COLLISION", location, declaration.temporaryName()));
+                }
+                int preparedAccess = method.access;
+                if (syntheticImplementations && (method.access & Opcodes.ACC_STATIC) != 0
+                        && (method.access & Opcodes.ACC_PRIVATE) == 0) {
+                    // Mixin 会重命名非 public synthetic 方法，最终输出恢复这些临时适配。
+                    preparedAccess = (method.access & ~Opcodes.ACC_PROTECTED) | Opcodes.ACC_PUBLIC | Opcodes.ACC_SYNTHETIC;
+                }
                 for (String targetName : targetNames) {
                     ClassNode target = targets.get(targetName);
                     if (target == null) {
                         diagnostics.add(problem("MISSING_TARGET_CLASS", location, targetName));
                         continue;
                     }
-                    MethodNode original = findTarget(target, method, annotation, location, diagnostics);
+                    BiFunction<MethodKey, MethodKey, MethodKey> mapper = (boolean) ClassFiles.value(annotation, "remap", true)
+                            ? mappings : (source, reference) -> reference;
+                    MethodNode original;
+                    try {
+                        original = findTarget(target, method, annotation, location, mapper, diagnostics);
+                    } catch (RuntimeException invalidMapping) {
+                        diagnostics.add(problem("INVALID_TARGET_MAPPING", location, invalidMapping.getMessage()));
+                        continue;
+                    }
                     if (original == null) {
                         continue;
                     }
-                    validateModifiers(target, original, method, location, diagnostics);
+                    boolean matchingName = original.name.equals(mapper.apply(location, new MethodKey(target.name, method.name, original.desc)).name());
+                    validateModifiers(target, original, method, location, matchingName, diagnostics);
+                    MethodKey originalKey = new MethodKey(target.name, original.name, original.desc);
+                    MethodKey implementationKey = new MethodKey(target.name, original.name, method.desc);
+                    MethodKey stagedKey = new MethodKey(target.name, declaration.temporaryName(), method.desc);
+                    if (!claimed.add(originalKey)) diagnostics.add(problem("DUPLICATE_TARGET", location, originalKey.toString()));
+                    if (!implementations.add(implementationKey)) diagnostics.add(problem("SIGNATURE_COLLISION", location, implementationKey.toString()));
+                    if (ClassFiles.findMethod(target, stagedKey.name(), stagedKey.descriptor()) != null) {
+                        diagnostics.add(problem("TEMPORARY_NAME_COLLISION", location, stagedKey.toString()));
+                    }
+                    int access = method.access | (original.access & Opcodes.ACC_FINAL);
+                    bindings.add(new OverwriteBinding(declaration, originalKey, stagedKey, implementationKey, access, preparedAccess));
+                    if (ClassFiles.annotation(original.visibleAnnotations, MixinAnnotations.FINAL) != null) {
+                        diagnostics.add(problem("FINAL_TARGET", location, originalKey.toString()));
+                    }
+                    if ((method.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0 || method.instructions.size() == 0) {
+                        diagnostics.add(problem("MISSING_IMPLEMENTATION", location, method.name));
+                    }
                     if (original.desc.equals(method.desc)) {
                         if (!((List<?>) ClassFiles.value(annotation, "parameters", List.of())).isEmpty()) {
                             diagnostics.add(problem("INVALID_REPRESENTATION_RULE", location, "Unchanged descriptor has parameter migration declarations"));
                         }
-                        if (!original.name.equals(method.name)) {
-                            nativeAliases.add(original.name);
-                        }
                         continue;
                     }
-                    nativeOverwrite = false;
                     MethodKey targetKey = new MethodKey(target.name, original.name, original.desc);
                     List<RepresentationMigration> representations = RepresentationRuleReader.read(annotation, targetKey, method,
                             targets, mixins, hierarchy, diagnostics, effectiveTargets);
-                    validateMigration(target, original, method, location, hierarchy, representations, diagnostics);
+                    validateMigration(target, original, method, location, matchingName, hierarchy, representations, diagnostics);
                     if (targetNames.size() > 1) {
                         diagnostics.add(problem("MULTI_TARGET_NOT_IMPLEMENTED", location, "Parameter migration needs one target class"));
                     }
-                    MethodKey originalKey = new MethodKey(target.name, original.name, original.desc);
-                    if (!claimed.add(originalKey)) {
-                        diagnostics.add(problem("DUPLICATE_TARGET", location, originalKey.toString()));
-                    }
-                    MethodKey implementationKey = new MethodKey(target.name, method.name, method.desc);
-                    if (!implementations.add(implementationKey)) {
-                        diagnostics.add(problem("SIGNATURE_COLLISION", location, implementationKey.toString()));
-                    }
-                    migrations.add(new Migration(originalKey, implementationKey, method.access, representations));
+                    migrations.add(new Migration(originalKey, implementationKey, access, representations));
                 }
-                if (nativeOverwrite) {
-                    addNativeOverwrite(method, annotation, nativeAliases);
-                } else if (syntheticImplementations && (method.access & Opcodes.ACC_STATIC) != 0
-                        && (method.access & Opcodes.ACC_PRIVATE) == 0) {
-                    // Mixin 会重命名非 public synthetic 方法，最终 access 从声明快照恢复。
-                    method.access = (method.access & ~Opcodes.ACC_PROTECTED) | Opcodes.ACC_PUBLIC | Opcodes.ACC_SYNTHETIC;
-                }
+                method.access = preparedAccess;
             }
+            if (diagnostics.isEmpty()) OverwriteDeclaration.project(mixin, declarations);
         }
+        validateFinalIdentities(targets, bindings, diagnostics);
         TypedOverwriteException.throwIfErrors(diagnostics);
         Map<String, byte[]> preparedMixins = new LinkedHashMap<>();
         mixins.forEach((name, node) -> preparedMixins.put(name, ClassFiles.write(node)));
-        return new PreparedOverwrites(originalSnapshot, preparedMixins, migrations, resources);
-    }
-
-    /** 仅改变目标相关注解，原生验证和应用节点共享此投影，TA 问题由最终绑定统一验证。 */
-    public void projectDeclarations(ClassNode mixin, List<String> targetNames) {
-        for (MethodNode method : mixin.methods) {
-            AnnotationNode annotation = ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_OVERWRITE);
-            if (annotation == null || targetNames.isEmpty()) continue;
-            String selector = (String) ClassFiles.value(annotation, "method", "");
-            int start = selector.indexOf('(');
-            boolean nativeOverwrite = start > 0 && validDescriptor(selector.substring(start))
-                    && selector.substring(start).equals(method.desc);
-            List<String> aliases = new ArrayList<>();
-            if (nativeOverwrite) aliases.add(selector.substring(0, start));
-            if (selector.isEmpty()) {
-                nativeOverwrite = true;
-                for (String name : targetNames) {
-                    try {
-                        byte[] bytes = resources.read(name);
-                        List<Diagnostic> pending = new ArrayList<>();
-                        MethodNode original = bytes == null ? null : findTarget(ClassFiles.read(bytes), method, annotation,
-                                new MethodKey(mixin.name, method.name, method.desc), pending);
-                        if (original == null || !original.desc.equals(method.desc)) {
-                            nativeOverwrite = false;
-                            break;
-                        }
-                        aliases.add(original.name);
-                    } catch (java.io.IOException | RuntimeException unavailable) {
-                        nativeOverwrite = false;
-                        break;
-                    }
-                }
-            }
-            if (nativeOverwrite) {
-                addNativeOverwrite(method, annotation, aliases);
-            }
-        }
+        return new PreparedOverwrites(originalSnapshot, preparedMixins, bindings, migrations, resources);
     }
 
     private MethodNode findTarget(ClassNode target, MethodNode implementation, AnnotationNode annotation,
-            MethodKey location, List<Diagnostic> diagnostics) {
+            MethodKey location, BiFunction<MethodKey, MethodKey, MethodKey> mappings, List<Diagnostic> diagnostics) {
         String selector = (String) ClassFiles.value(annotation, "method", "");
         List<String> names = new ArrayList<>();
         names.add(implementation.name);
@@ -199,12 +201,14 @@ public final class TypedOverwriteAnalyzer {
         }
         List<MethodNode> matches;
         if (selector.isEmpty()) {
-            MethodNode exact = ClassFiles.findMethod(target, implementation.name, implementation.desc);
+            MethodKey mapped = mappings.apply(location, new MethodKey(target.name, implementation.name, implementation.desc));
+            MethodNode exact = ClassFiles.findMethod(target, mapped.name(), mapped.descriptor());
             if (exact != null) {
                 return exact;
             }
             int parameterCount = Type.getArgumentTypes(implementation.desc).length;
-            matches = target.methods.stream().filter(method -> names.contains(method.name)
+            matches = target.methods.stream().filter(method -> names.stream().anyMatch(name -> method.name.equals(
+                    mappings.apply(location, new MethodKey(target.name, name, method.desc)).name()))
                     && Type.getArgumentTypes(method.desc).length == parameterCount).toList();
         } else {
             int descriptorStart = selector.indexOf('(');
@@ -212,8 +216,13 @@ public final class TypedOverwriteAnalyzer {
                 diagnostics.add(problem("INVALID_SELECTOR", location, selector));
                 return null;
             }
-            String name = selector.substring(0, descriptorStart);
-            String descriptor = selector.substring(descriptorStart);
+            MethodKey mapped = mappings.apply(location, new MethodKey(target.name, selector.substring(0, descriptorStart), selector.substring(descriptorStart)));
+            if (!mapped.owner().equals(target.name)) {
+                diagnostics.add(problem("INVALID_TARGET_MAPPING", location, mapped.toString()));
+                return null;
+            }
+            String name = mapped.name();
+            String descriptor = mapped.descriptor();
             matches = target.methods.stream()
                     .filter(method -> method.name.equals(name) && method.desc.equals(descriptor)).toList();
         }
@@ -226,7 +235,7 @@ public final class TypedOverwriteAnalyzer {
     }
 
     private void validateModifiers(ClassNode target, MethodNode original, MethodNode implementation,
-            MethodKey location, List<Diagnostic> diagnostics) {
+            MethodKey location, boolean matchingName, List<Diagnostic> diagnostics) {
         if (original.name.startsWith("<") || implementation.name.startsWith("<")) {
             diagnostics.add(problem("INITIALIZER_NOT_SUPPORTED", location, original.name));
         }
@@ -236,13 +245,13 @@ public final class TypedOverwriteAnalyzer {
         if (visibility(implementation.access) < visibility(original.access)) {
             diagnostics.add(problem("VISIBILITY_REDUCTION", location, target.name + "." + original.name));
         }
-        if (!original.name.equals(implementation.name) && (original.access & Opcodes.ACC_PRIVATE) == 0) {
+        if (!matchingName && (original.access & Opcodes.ACC_PRIVATE) == 0) {
             diagnostics.add(problem("NON_PRIVATE_ALIAS", location, original.name));
         }
     }
 
     private void validateMigration(ClassNode target, MethodNode original, MethodNode implementation,
-            MethodKey location, ClassHierarchy hierarchy, List<RepresentationMigration> representations, List<Diagnostic> diagnostics) {
+            MethodKey location, boolean matchingName, ClassHierarchy hierarchy, List<RepresentationMigration> representations, List<Diagnostic> diagnostics) {
         if (!Type.getReturnType(original.desc).equals(Type.getReturnType(implementation.desc))) {
             diagnostics.add(problem("RETURN_TYPE_NOT_IMPLEMENTED", location,
                     Type.getReturnType(original.desc) + " -> " + Type.getReturnType(implementation.desc)));
@@ -261,15 +270,17 @@ public final class TypedOverwriteAnalyzer {
                         originalParameters[index] + " -> " + newParameters[index]));
             }
         }
-        if (!original.name.equals(implementation.name)) {
+        if (!matchingName) {
             diagnostics.add(problem("MIGRATION_ALIAS_NOT_IMPLEMENTED", location, original.name));
-        }
-        if (ClassFiles.findMethod(target, original.name, implementation.desc) != null) {
-            diagnostics.add(problem("SIGNATURE_COLLISION", location, original.name + implementation.desc));
         }
         if ((implementation.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0 || implementation.instructions.size() == 0) {
             diagnostics.add(problem("MISSING_IMPLEMENTATION", location, implementation.name));
         }
+        validateMigrationDispatch(target, original, location, hierarchy, diagnostics);
+    }
+
+    static void validateMigrationDispatch(ClassNode target, MethodNode original, MethodKey location,
+            ClassHierarchy hierarchy, List<Diagnostic> diagnostics) {
         boolean fixedDispatch = (original.access & (Opcodes.ACC_STATIC | Opcodes.ACC_PRIVATE | Opcodes.ACC_FINAL)) != 0
                 || (target.access & Opcodes.ACC_FINAL) != 0;
         if (!fixedDispatch || (target.access & Opcodes.ACC_INTERFACE) != 0) {
@@ -282,6 +293,29 @@ public final class TypedOverwriteAnalyzer {
             }
         } catch (IllegalArgumentException failure) {
             diagnostics.add(problem("MISSING_HIERARCHY", location, failure.getMessage()));
+        }
+    }
+
+    private static void validateFinalIdentities(Map<String, ClassNode> targets, List<OverwriteBinding> bindings,
+            List<Diagnostic> diagnostics) {
+        Map<MethodKey, OverwriteBinding> originals = new LinkedHashMap<>();
+        Map<MethodKey, Integer> replacements = new LinkedHashMap<>();
+        for (OverwriteBinding binding : bindings) {
+            originals.putIfAbsent(binding.original(), binding);
+            replacements.merge(binding.replacement(), 1, Integer::sum);
+        }
+        for (OverwriteBinding binding : bindings) {
+            if (!binding.migrates() || replacements.get(binding.replacement()) > 1) continue;
+            MethodKey replacement = binding.replacement();
+            if (ClassFiles.findMethod(targets.get(replacement.owner()), replacement.name(), replacement.descriptor()) == null) continue;
+            OverwriteBinding previous = originals.get(replacement);
+            if (previous == null) {
+                diagnostics.add(problem("SIGNATURE_COLLISION", binding.declaration().source(), replacement.toString()));
+            } else {
+                diagnostics.add(problem("METHOD_IDENTITY_REUSE_NOT_IMPLEMENTED", binding.declaration().source(),
+                        binding.original() + " -> " + replacement + " reuses original identity of "
+                                + previous.declaration().source() + " -> " + previous.replacement()));
+            }
         }
     }
 
@@ -318,45 +352,6 @@ public final class TypedOverwriteAnalyzer {
             values.forEach(value -> names.add(((String) value).replace('.', '/')));
         }
         return names.stream().distinct().toList();
-    }
-
-    private static void addNativeOverwrite(MethodNode method, AnnotationNode declaration, List<String> aliases) {
-        if (ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.OVERWRITE) != null) return;
-        AnnotationNode overwrite = new AnnotationNode(MixinAnnotations.OVERWRITE);
-        declaration.accept(overwrite);
-        for (String alias : aliases) if (!alias.equals(method.name)) addAlias(overwrite, alias);
-        removeValue(overwrite, "method");
-        removeValue(overwrite, "parameters");
-        method.visibleAnnotations.add(overwrite);
-    }
-
-    private static void removeValue(AnnotationNode annotation, String name) {
-        if (annotation.values == null) {
-            return;
-        }
-        for (int index = 0; index < annotation.values.size(); index += 2) {
-            if (name.equals(annotation.values.get(index))) {
-                annotation.values.remove(index);
-                annotation.values.remove(index);
-                return;
-            }
-        }
-    }
-
-    private static void addAlias(AnnotationNode annotation, String name) {
-        List<String> aliases = new ArrayList<>();
-        Object existing = ClassFiles.value(annotation, "aliases", List.of());
-        if (existing instanceof Collection<?> values) {
-            values.forEach(value -> aliases.add((String) value));
-        }
-        if (!aliases.contains(name)) {
-            aliases.add(name);
-        }
-        removeValue(annotation, "aliases");
-        if (annotation.values == null) {
-            annotation.values = new ArrayList<>();
-        }
-        annotation.values.addAll(List.of("aliases", aliases));
     }
 
     private static Diagnostic problem(String code, MethodKey method, String message) {

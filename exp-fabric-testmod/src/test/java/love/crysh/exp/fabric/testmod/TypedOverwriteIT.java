@@ -44,6 +44,1400 @@ class TypedOverwriteIT {
     Path temporary;
 
     @ParameterizedTest
+    @ValueSource(strings = {"removed", "retained", "static", "private", "method-final", "unchanged", "new-final", "widen-final",
+            "inherited", "subclass-primitive", "subclass-representation"})
+    void rechecksMigrationDispatchAfterOrdinaryMixin(String scenario) throws Exception {
+        boolean representation = scenario.endsWith("representation");
+        boolean withChild = scenario.startsWith("subclass");
+        boolean unchanged = scenario.equals("unchanged") || scenario.equals("new-final") || scenario.equals("method-final") || scenario.equals("widen-final");
+        String oldType = representation ? "long" : "int";
+        String originalFlags = scenario.equals("static") ? "public static " : scenario.equals("widen-final") ? "private final "
+                : scenario.equals("private") ? "private " : scenario.equals("method-final") || scenario.equals("inherited") ? "public final " : "public ";
+        String implementationFlags = scenario.equals("static") ? "public static " : scenario.equals("private") ? "private "
+                : scenario.equals("new-final") || scenario.equals("widen-final") ? "public final " : "public ";
+        String argument = representation ? "new Pos(3).asLong()" : "3";
+        String subject = "package love.crysh.exp;public final class Subject {" + originalFlags + "int value(" + oldType
+                + " x){return 1;}public int run(){return value(" + argument + ");}}";
+        String pos = "package love.crysh.exp;public record Pos(long value){public long asLong(){return value;}}";
+        Map<String, byte[]> resources = Map.of();
+        if (withChild) {
+            Path child = compile("child-fixture", Map.of(SUBJECT, subject.replace("final class", "class"), "love.crysh.exp.Pos", pos,
+                    "love.crysh.exp.Child", "package love.crysh.exp;public class Child extends Subject {public int value(" + oldType + " x){return 77;}}"), List.of());
+            resources = Map.of("love/crysh/exp/Child.class", Files.readAllBytes(child.resolve("love/crysh/exp/Child.class")));
+        }
+        String source = "@love.crysh.mixinta.anno.TypedOverwrite(method=\"value(" + (representation ? "J" : "I") + ")I\""
+                + (representation ? ",parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0,rules=SubjectMixin.class)" : "")
+                + ")" + implementationFlags + "int value(" + (representation ? "love.crysh.exp.Pos" : unchanged ? "int" : "double") + " x){return 2;}"
+                + (representation ? """
+                    @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,method="love.crysh.exp.Pos.asLong()J")
+                    private static love.crysh.exp.Pos keep(love.crysh.exp.Pos value){return value;}
+                    @love.crysh.mixinta.anno.TypeRule(love.crysh.mixinta.anno.TypeRule.Kind.READ)
+                    private static love.crysh.exp.Pos read(love.crysh.exp.Pos value){return java.util.Objects.requireNonNull(value);}
+                    """ : "");
+        String mutation = scenario.equals("retained") ? "" : scenario.equals("inherited") ? """
+                node.superName="love/crysh/exp/Parent";
+                for(var method:node.methods)if(method.name.equals("<init>"))for(var instruction:method.instructions){
+                    if(instruction instanceof org.objectweb.asm.tree.MethodInsnNode call&&call.name.equals("<init>"))call.owner=node.superName;
+                }
+                """ : "node.access&=~org.objectweb.asm.Opcodes.ACC_FINAL;";
+        String plugin = """
+                package fixture;public class Plugin implements org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin{
+                    public void onLoad(String name){}
+                    public String getRefMapperConfig(){return null;}
+                    public boolean shouldApplyMixin(String target,String mixin){return true;}
+                    public void acceptTargets(java.util.Set<String> own,java.util.Set<String> other){}
+                    public java.util.List<String> getMixins(){return null;}
+                    public void preApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){}
+                    public void postApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){
+                        if(node.name.equals("love/crysh/exp/Subject")){%s}
+                    }
+                }
+                """.formatted(mutation);
+        Result result = launch(Map.of(SUBJECT, subject, "love.crysh.exp.Pos", pos,
+                "love.crysh.exp.Parent", "package love.crysh.exp;public class Parent {public int value(int x){return 77;}}",
+                "love.crysh.exp.Main", """
+                        package love.crysh.exp;public class Main{public static void main(String[] args)throws Exception{
+                            System.out.println("BUSINESS_EXECUTED");Subject receiver=%s;System.out.println("RESULT="+receiver.run());
+                        }}
+                        """.formatted(withChild ? "(Subject)Class.forName(\"love.crysh.exp.Child\").getConstructor().newInstance()" : "new Subject()")),
+                Map.of("SubjectMixin", mixin("SubjectMixin", 1000, source)), List.of(), Map.of("fixture.Plugin", plugin), resources);
+        if (withChild || scenario.equals("removed") || scenario.equals("new-final") || scenario.equals("widen-final") || scenario.equals("inherited")) {
+            result.failure(scenario.equals("inherited") ? "OVERRIDE_CHAIN_NOT_IMPLEMENTED" : "TARGET_CHANGED_AFTER_PREPARATION",
+                    "phase=ANALYZING", "outputsPublished=false");
+            if (!scenario.equals("inherited")) result.contains("lost the final guarantee");
+        } else {
+            result.success();
+            result.contains("RESULT=2");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"abstract-class", "protected-abstract-class", "class-override", "abstract-interface", "concrete-interface", "shadowed-conflict"})
+    void requiresExecutableDefaultDispatchBeforePublication(String scenario) throws Exception {
+        boolean interfaceCase = scenario.endsWith("interface") || scenario.equals("shadowed-conflict");
+        Map<String, String> app = Map.of(
+                SUBJECT, "package love.crysh.exp;public interface Subject {private int value(){return 1;}default int run(){return value();}}",
+                "love.crysh.exp.Base", "package love.crysh.exp;public class Base {public int value(){return 7;}}",
+                "love.crysh.exp.Mask", "package love.crysh.exp;public interface Mask extends Subject {}",
+                "love.crysh.exp.Other", "package love.crysh.exp;public interface Other {default int value(){return 8;}}",
+                "love.crysh.exp.Third", "package love.crysh.exp;public interface Third {default int value(){return 9;}}",
+                "love.crysh.exp.Child", "package love.crysh.exp;public class Child " + (interfaceCase ? "implements Mask" : "extends Base implements Subject")
+                        + " {" + (scenario.equals("class-override") ? "public int value(){return 6;}" : "") + "}",
+                "love.crysh.exp.Main", """
+                        package love.crysh.exp;public class Main{public static void main(String[] args){
+                            System.out.println("BUSINESS_EXECUTED");System.out.println("RESULT="+new Child().run());
+                        }}
+                        """);
+        Map<String, String> mixins = new LinkedHashMap<>();
+        mixins.put("SubjectMixin", """
+                package fixture.mixin;@org.spongepowered.asm.mixin.Mixin(targets="love.crysh.exp.Subject",remap=false)public interface SubjectMixin{
+                    @love.crysh.mixinta.anno.TypedOverwrite default int value(){return 2;}
+                }
+                """);
+        String owner = interfaceCase ? "Mask" : "Base";
+        mixins.put(owner + "Mixin", "package fixture.mixin;@org.spongepowered.asm.mixin.Mixin(targets=\"love.crysh.exp." + owner
+                + "\",remap=false)public " + (interfaceCase ? "interface " : "class ") + owner + "Mixin {}");
+        if (scenario.equals("shadowed-conflict")) mixins.put("ChildMixin",
+                "package fixture.mixin;@org.spongepowered.asm.mixin.Mixin(targets=\"love.crysh.exp.Child\",remap=false)public class ChildMixin {}");
+        String mutation = interfaceCase ? """
+                if(node.name.equals("love/crysh/exp/Mask")){
+                    var method=new org.objectweb.asm.tree.MethodNode(org.objectweb.asm.Opcodes.ACC_PUBLIC|%s,"value","()I",null,null);
+                    if(%s){
+                        method.instructions.add(new org.objectweb.asm.tree.IntInsnNode(org.objectweb.asm.Opcodes.BIPUSH,6));
+                        method.instructions.add(new org.objectweb.asm.tree.InsnNode(org.objectweb.asm.Opcodes.IRETURN));method.maxStack=1;method.maxLocals=1;
+                    }
+                    node.methods.add(method);
+                }
+                """.formatted(scenario.equals("concrete-interface") ? "0" : "org.objectweb.asm.Opcodes.ACC_ABSTRACT", scenario.equals("concrete-interface")) : """
+                if(node.name.equals("love/crysh/exp/Base")){
+                    node.access|=org.objectweb.asm.Opcodes.ACC_ABSTRACT;
+                    for(var method:node.methods)if(method.name.equals("value")){
+                        method.access=org.objectweb.asm.Opcodes.ACC_ABSTRACT|org.objectweb.asm.Opcodes.%s;
+                        method.instructions.clear();method.localVariables=null;method.tryCatchBlocks.clear();
+                    }
+                }
+                """.formatted(scenario.startsWith("protected") ? "ACC_PROTECTED" : "ACC_PUBLIC");
+        if (scenario.equals("shadowed-conflict")) mutation += """
+                if(node.name.equals("love/crysh/exp/Child")){node.interfaces.add("love/crysh/exp/Other");node.interfaces.add("love/crysh/exp/Third");}
+                """;
+        String plugin = """
+                package fixture;public class Plugin implements org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin{
+                    public void onLoad(String name){}
+                    public String getRefMapperConfig(){return null;}
+                    public boolean shouldApplyMixin(String target,String mixin){return true;}
+                    public void acceptTargets(java.util.Set<String> own,java.util.Set<String> other){}
+                    public java.util.List<String> getMixins(){return null;}
+                    public void preApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){}
+                    public void postApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){%s}
+                }
+                """.formatted(mutation);
+        Result result = launch(app, mixins, List.of(), Map.of("fixture.Plugin", plugin));
+        if (scenario.equals("class-override") || scenario.equals("concrete-interface")) {
+            result.success();
+            result.contains("RESULT=6");
+        } else {
+            String code = scenario.startsWith("protected") ? "DEFAULT_METHOD_ACCESS_CONFLICT"
+                    : scenario.equals("shadowed-conflict") ? "DEFAULT_METHOD_CONFLICT" : "DEFAULT_METHOD_ABSTRACT_CONFLICT";
+            result.failure(code, "phase=ANALYZING", "outputsPublished=false");
+            result.contains("love/crysh/exp/" + (scenario.equals("shadowed-conflict") ? "Other" : owner) + ".value()I");
+            assertFalse(result.log().contains("AbstractMethodError"), result.log());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"direct", "handle", "condy", "independent", "late-direct", "late-handle", "late-condy"})
+    void preservesSelectedTemporaryImplementationsAcrossPublication(String scenario) throws Exception {
+        boolean independent = scenario.equals("independent");
+        boolean handle = scenario.endsWith("handle") || scenario.endsWith("condy");
+        String mutation = """
+                for(var instruction:method.instructions.toArray())if(instruction instanceof org.objectweb.asm.tree.MethodInsnNode call
+                        &&(call.name.equals("value")||call.name.equals("placeholder"))){
+                    call.owner="love/crysh/exp/Parent";call.name=staged;
+                    if(%s){
+                        Object constant=new org.objectweb.asm.Handle(org.objectweb.asm.Opcodes.H_INVOKESPECIAL,"love/crysh/exp/Parent",staged,"()I",false);
+                        if(%s)constant=new org.objectweb.asm.ConstantDynamic("handle","Ljava/lang/invoke/MethodHandle;",
+                            new org.objectweb.asm.Handle(org.objectweb.asm.Opcodes.H_INVOKESTATIC,"love/crysh/exp/Bootstrap","constant",
+                                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;Ljava/lang/invoke/MethodHandle;)Ljava/lang/Object;",false),constant);
+                        method.instructions.insertBefore(call,new org.objectweb.asm.tree.LdcInsnNode(constant));
+                        method.instructions.insertBefore(call,new org.objectweb.asm.tree.InsnNode(org.objectweb.asm.Opcodes.SWAP));
+                        method.instructions.set(call,new org.objectweb.asm.tree.MethodInsnNode(org.objectweb.asm.Opcodes.INVOKEVIRTUAL,"java/lang/invoke/MethodHandle","invokeExact","(L"+node.name+";)I",false));
+                        method.maxStack=2;
+                    }
+                }
+                """.formatted(handle, scenario.endsWith("condy"));
+        String business = "System.out.println(\"RESULT=\"+Caller.run());";
+        if (scenario.startsWith("late")) business = """
+                String staged=java.util.Objects.requireNonNull(System.getProperty("fixture.stagedValue"));
+                var transformer=(org.spongepowered.asm.mixin.transformer.IMixinTransformer)org.spongepowered.asm.mixin.MixinEnvironment.getCurrentEnvironment().getActiveTransformer();
+                var extensions=(org.spongepowered.asm.mixin.transformer.ext.Extensions)transformer.getExtensions();
+                var registry=extensions.getSyntheticClassRegistry();
+                var register=registry.getClass().getDeclaredMethod("registerSyntheticClass",org.spongepowered.asm.service.ISyntheticClassInfo.class);register.setAccessible(true);
+                register.invoke(registry,new org.spongepowered.asm.service.ISyntheticClassInfo(){
+                    public org.spongepowered.asm.mixin.extensibility.IMixinInfo getMixin(){return null;}
+                    public String getName(){return "love/crysh/exp/GeneratedLate";}
+                    public String getClassName(){return "love.crysh.exp.GeneratedLate";}
+                    public boolean isLoaded(){return false;}
+                });
+                extensions.add(new org.spongepowered.asm.mixin.transformer.ext.IClassGenerator(){
+                    public String getName(){return "selected-temporary-generator";}
+                    public boolean generate(String name,org.objectweb.asm.tree.ClassNode node){
+                        if(!name.equals("love.crysh.exp.GeneratedLate"))return false;
+                        node.version=org.objectweb.asm.Opcodes.V25;node.access=org.objectweb.asm.Opcodes.ACC_PUBLIC|org.objectweb.asm.Opcodes.ACC_SUPER;
+                        node.name="love/crysh/exp/GeneratedLate";node.superName="love/crysh/exp/Subject";
+                        var constructor=new org.objectweb.asm.tree.MethodNode(org.objectweb.asm.Opcodes.ACC_PUBLIC,"<init>","()V",null,null);
+                        constructor.instructions.add(new org.objectweb.asm.tree.VarInsnNode(org.objectweb.asm.Opcodes.ALOAD,0));
+                        constructor.instructions.add(new org.objectweb.asm.tree.MethodInsnNode(org.objectweb.asm.Opcodes.INVOKESPECIAL,node.superName,"<init>","()V",false));
+                        constructor.instructions.add(new org.objectweb.asm.tree.InsnNode(org.objectweb.asm.Opcodes.RETURN));constructor.maxStack=1;constructor.maxLocals=1;node.methods.add(constructor);
+                        var method=new org.objectweb.asm.tree.MethodNode(org.objectweb.asm.Opcodes.ACC_PUBLIC|org.objectweb.asm.Opcodes.ACC_STATIC,"run","()I",null,null);
+                        method.instructions.add(new org.objectweb.asm.tree.TypeInsnNode(org.objectweb.asm.Opcodes.NEW,node.name));
+                        method.instructions.add(new org.objectweb.asm.tree.InsnNode(org.objectweb.asm.Opcodes.DUP));
+                        method.instructions.add(new org.objectweb.asm.tree.MethodInsnNode(org.objectweb.asm.Opcodes.INVOKESPECIAL,node.name,"<init>","()V",false));
+                        method.instructions.add(new org.objectweb.asm.tree.MethodInsnNode(org.objectweb.asm.Opcodes.INVOKESPECIAL,node.superName,"value","()I",false));
+                        %s
+                        method.instructions.add(new org.objectweb.asm.tree.InsnNode(org.objectweb.asm.Opcodes.IRETURN));method.maxStack=2;node.methods.add(method);return true;
+                    }
+                });
+                var generated=Class.forName("love.crysh.exp.GeneratedLate",true,Main.class.getClassLoader());
+                System.out.println("RESULT="+generated.getMethod("run").invoke(null));
+                """.formatted(mutation);
+        Map<String, String> app = Map.of(
+                "love.crysh.exp.Parent", "package love.crysh.exp;public class Parent{public int placeholder(){return 9;}}",
+                SUBJECT, "package love.crysh.exp;public class Subject extends Parent{public int value(){return 1;}}",
+                "love.crysh.exp.Caller", "package love.crysh.exp;public class Caller extends " + (independent ? "Parent" : "Subject")
+                        + "{public int invoke(){return super." + (independent ? "placeholder" : "value") + "();}public static int run(){return new Caller().invoke();}}",
+                "love.crysh.exp.Bootstrap", """
+                        package love.crysh.exp;public class Bootstrap{
+                            public static Object constant(java.lang.invoke.MethodHandles.Lookup lookup,String name,Class<?> type,java.lang.invoke.MethodHandle handle){return handle;}
+                        }
+                        """,
+                "love.crysh.exp.Main", """
+                        package love.crysh.exp;public class Main{public static void main(String[] args)throws Exception{
+                            var phase=love.crysh.mixinta.runtime.TypedOverwriteRuntime.class.getDeclaredField("phase");phase.setAccessible(true);
+                            if(!phase.get(null).toString().equals("READY"))throw new AssertionError(phase.get(null));
+                            System.out.println("BUSINESS_EXECUTED");%s
+                            if(!phase.get(null).toString().equals("READY"))throw new AssertionError(phase.get(null));
+                        }}
+                        """.formatted(business));
+        String plugin = """
+                package fixture;public class Plugin implements org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin{
+                    public void onLoad(String name){}
+                    public String getRefMapperConfig(){return null;}
+                    public boolean shouldApplyMixin(String target,String mixin){return true;}
+                    public void acceptTargets(java.util.Set<String> own,java.util.Set<String> other){}
+                    public java.util.List<String> getMixins(){return null;}
+                    public void preApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){}
+                    public void postApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){
+                        try{
+                            var field=love.crysh.mixinta.runtime.TypedOverwriteRuntime.class.getDeclaredField("prepared");field.setAccessible(true);
+                            var prepared=(love.crysh.mixinta.analysis.PreparedOverwrites)field.get(null);
+                            String staged=prepared.bindings().stream().filter(binding->binding.original().name().equals("value")).findFirst().orElseThrow().staged().name();
+                            System.setProperty("fixture.stagedValue",staged);
+                            if(node.name.equals("love/crysh/exp/Parent"))for(var method:node.methods)if(method.name.equals("placeholder"))method.name=staged;
+                            if(node.name.equals("love/crysh/exp/Caller"))for(var method:node.methods)if(method.name.equals("invoke")){%s}
+                        }catch(ReflectiveOperationException failure){throw new RuntimeException(failure);}
+                    }
+                }
+                """.formatted(mutation);
+        Result result = launch(app, Map.of(
+                "SubjectMixin", mixin("SubjectMixin", 1000, "@love.crysh.mixinta.anno.TypedOverwrite public final int value(){return 2;}"),
+                "ParentMixin", "package fixture.mixin;@org.spongepowered.asm.mixin.Mixin(targets=\"love.crysh.exp.Parent\",remap=false)public class ParentMixin{}",
+                "CallerMixin", "package fixture.mixin;@org.spongepowered.asm.mixin.Mixin(targets=\"love.crysh.exp.Caller\",remap=false)public class CallerMixin{}"),
+                List.of(), Map.of("fixture.Plugin", plugin));
+        result.success();
+        result.contains("RESULT=" + (independent ? 9 : 2));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"protected-direct", "package-direct", "protected-inherited", "package-inherited",
+            "protected-cross-package", "package-cross-package", "private-inherited", "public-inherited", "public-override", "nonpublic-owner"})
+    void verifiesClassMethodAccessForNewDefaultsBeforePublication(String scenario) throws Exception {
+        boolean direct = scenario.endsWith("direct");
+        boolean nonpublicOwner = scenario.equals("nonpublic-owner");
+        String basePackage = scenario.endsWith("cross-package") ? "other" : "love.crysh.exp";
+        String visibility = scenario.startsWith("protected") || scenario.equals("public-override") ? "protected "
+                : scenario.startsWith("package") ? "" : scenario.startsWith("private") ? "private " : "public ";
+        String receiver = nonpublicOwner ? "love.crysh.exp.child.Child" : "love.crysh.exp.Child";
+        String selectedOwner = direct ? "love/crysh/exp/Child" : basePackage.replace('.', '/') + "/Base";
+        Map<String, String> app = new LinkedHashMap<>();
+        app.put(SUBJECT, "package love.crysh.exp;public interface Subject {private int value(){return 1;}default int run(){return value();}}");
+        app.put(basePackage + ".Base", "package " + basePackage + ";" + (nonpublicOwner ? "" : "public ")
+                + "class Base {" + visibility + "int value(){return 7;}}");
+        app.put("love.crysh.exp.Bridge", "package love.crysh.exp;public class Bridge extends " + basePackage + ".Base {}");
+        app.put(receiver, "package " + (nonpublicOwner ? "love.crysh.exp.child" : "love.crysh.exp") + ";public class Child "
+                + (direct ? "" : "extends " + (nonpublicOwner ? "love.crysh.exp.Bridge" : basePackage + ".Base") + " ")
+                + "implements love.crysh.exp.Subject {" + (direct ? visibility + "int value(){return 7;}"
+                    : scenario.equals("public-override") ? "public int value(){return 7;}" : "") + "}");
+        app.put("love.crysh.exp.Main", """
+                package love.crysh.exp;public class Main{public static void main(String[] args)throws Exception{
+                    var phase=love.crysh.mixinta.runtime.TypedOverwriteRuntime.class.getDeclaredField("phase");phase.setAccessible(true);
+                    if(!phase.get(null).toString().equals("READY"))throw new AssertionError(phase.get(null));
+                    System.out.println("BUSINESS_EXECUTED");System.out.println("RESULT="+new %s().run());
+                }}
+                """.formatted(receiver));
+        Result result = launch(app, Map.of("SubjectMixin", """
+                package fixture.mixin;@org.spongepowered.asm.mixin.Mixin(targets="love.crysh.exp.Subject",remap=false)public interface SubjectMixin{
+                    @love.crysh.mixinta.anno.TypedOverwrite default int value(){return 2;}
+                }
+                """), List.of());
+        if (scenario.startsWith("protected") || scenario.startsWith("package")) {
+            result.failure("DEFAULT_METHOD_ACCESS_CONFLICT", "Child.value()", "Selected class method " + selectedOwner + ".value()I",
+                    "must be public", "phase=ANALYZING", "outputsPublished=false");
+            assertFalse(result.log().contains("IllegalAccessError"), result.log());
+        } else {
+            result.success();
+            result.contains("RESULT=" + (scenario.startsWith("private") ? 2 : 7));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"protected", "package", "public", "private", "abstract"})
+    void checksLateDefinedClassMethodAccessForNewDefaults(String visibility) throws Exception {
+        boolean abstractMethod = visibility.equals("abstract");
+        boolean rejected = visibility.equals("protected") || visibility.equals("package") || abstractMethod;
+        String failureCode = abstractMethod ? "DEFAULT_METHOD_ABSTRACT_CONFLICT" : "DEFAULT_METHOD_ACCESS_CONFLICT";
+        String subject = "package love.crysh.exp;public interface Subject {private int value(){return 1;}default int run(){return value();}}";
+        String base = "package love.crysh.exp;public class Base {" + (visibility.equals("package") ? "" : abstractMethod ? "public " : visibility + " ") + "int value(){return 7;}}";
+        Path late = compile("late", Map.of(SUBJECT, subject, "love.crysh.exp.Base", base,
+                "love.crysh.exp.LateChild", "package love.crysh.exp;public class LateChild extends Base implements Subject {}"), List.of());
+        byte[] child = Files.readAllBytes(late.resolve("love/crysh/exp/LateChild.class"));
+        String verification = rejected ? """
+                try{
+                    java.lang.invoke.MethodHandles.lookup().defineClass(bytes);
+                    throw new AssertionError("Late non-public implementation was accepted");
+                }catch(LinkageError expected){}
+                var runtime=love.crysh.mixinta.runtime.TypedOverwriteRuntime.class;
+                var phase=runtime.getDeclaredField("phase");phase.setAccessible(true);
+                if(!phase.get(null).toString().equals("FAILED"))throw new AssertionError(phase.get(null));
+                var field=runtime.getDeclaredField("failure");field.setAccessible(true);
+                Object retained=field.get(null);
+                var getCause=retained.getClass().getDeclaredMethod("cause");getCause.setAccessible(true);
+                Throwable original=(Throwable)getCause.invoke(retained);
+                if(!original.getMessage().contains("%s"))throw new AssertionError(original);
+                if(!original.getMessage().contains("love/crysh/exp/Base.value()I"))throw new AssertionError(original);
+                for(int attempt=0;attempt<2;attempt++){
+                    try{
+                        love.crysh.mixinta.runtime.TypedOverwriteRuntime.initialize();
+                        throw new AssertionError("Retained failure was ignored");
+                    }catch(IllegalStateException repeated){
+                        if(repeated.getCause()!=original)throw new AssertionError("Cause identity changed",repeated);
+                        if(!repeated.getMessage().contains("phase=READY outputsPublished=true"))throw new AssertionError(repeated);
+                    }
+                }
+                try{
+                    Class.forName("love.crysh.exp.Subject",true,Main.class.getClassLoader());
+                    throw new AssertionError("Participant definition succeeded after failure");
+                }catch(RuntimeException failure){
+                    Throwable actual=failure;
+                    while(actual!=original&&actual.getCause()!=null)actual=actual.getCause();
+                    if(actual!=original)throw new AssertionError("Participant lost retained cause",failure);
+                }
+                if(field.get(null)!=retained)throw new AssertionError("First failure was replaced");
+                System.out.println("LATE_DEFAULT_ACCESS_FAILURE_RETAINED");
+                """.formatted(failureCode) : """
+                var lateClass=java.lang.invoke.MethodHandles.lookup().defineClass(bytes);
+                Subject receiver=(Subject)lateClass.getConstructor().newInstance();
+                if(receiver.run()!=%d)throw new AssertionError(receiver.run());
+                System.out.println("LATE_DEFAULT_ACCESS_SUCCEEDED");
+                """.formatted(visibility.equals("private") ? 2 : 7);
+        Result result = launch(Map.of(SUBJECT, subject, "love.crysh.exp.Base", abstractMethod
+                ? "package love.crysh.exp;public abstract class Base {public abstract int value();}" : base, "love.crysh.exp.Main", """
+                package love.crysh.exp;public class Main{public static void main(String[] args)throws Exception{
+                    var initialPhase=love.crysh.mixinta.runtime.TypedOverwriteRuntime.class.getDeclaredField("phase");initialPhase.setAccessible(true);
+                    if(!initialPhase.get(null).toString().equals("READY"))throw new AssertionError(initialPhase.get(null));
+                    System.out.println("BUSINESS_EXECUTED");
+                    try(var stream=Main.class.getClassLoader().getResourceAsStream("fixture/late.bin")){
+                        byte[] bytes=stream.readAllBytes();%s
+                    }
+                }}
+                """.formatted(verification)), Map.of("SubjectMixin", """
+                package fixture.mixin;@org.spongepowered.asm.mixin.Mixin(targets="love.crysh.exp.Subject",remap=false)public interface SubjectMixin{
+                    @love.crysh.mixinta.anno.TypedOverwrite default int value(){return 2;}
+                }
+                """), List.of(), Map.of(), Map.of("fixture/late.bin", child));
+        result.success();
+        result.contains(rejected ? "LATE_DEFAULT_ACCESS_FAILURE_RETAINED" : "LATE_DEFAULT_ACCESS_SUCCEEDED");
+        if (rejected) result.contains(failureCode);
+        assertFalse(result.log().contains("IllegalAccessError"), result.log());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"conflict", "class-override", "subinterface", "single-default", "abstract-source"})
+    void verifiesNewInterfaceDefaultsBeforePublication(String scenario) throws Exception {
+        String original = scenario.equals("abstract-source") ? "int value();" : "private int value(){return 1;}";
+        String child = switch (scenario) {
+            case "class-override", "abstract-source" -> "implements Subject,Other {public int value(){return 7;}}";
+            case "subinterface" -> "implements Better {}";
+            case "single-default" -> "implements Subject {}";
+            default -> "implements Subject,Other {}";
+        };
+        Map<String, String> app = Map.of(
+                SUBJECT, "package love.crysh.exp;public interface Subject{" + original + "}",
+                "love.crysh.exp.Other", "package love.crysh.exp;public interface Other{default int value(){return 77;}}",
+                "love.crysh.exp.Better", "package love.crysh.exp;public interface Better extends Subject,Other{default int value(){return 6;}}",
+                "love.crysh.exp.Child", "package love.crysh.exp;public class Child " + child,
+                "love.crysh.exp.Main", """
+                        package love.crysh.exp;public class Main{public static void main(String[] args)throws Exception{
+                            System.out.println("BUSINESS_EXECUTED");System.out.println("RESULT="+Child.class.getMethod("value").invoke(new Child()));
+                        }}
+                        """);
+        Result result = launch(app, Map.of("SubjectMixin", """
+                package fixture.mixin;@org.spongepowered.asm.mixin.Mixin(targets="love.crysh.exp.Subject",remap=false)public interface SubjectMixin{
+                    @love.crysh.mixinta.anno.TypedOverwrite default int value(){return 2;}
+                }
+                """), List.of());
+        if (scenario.equals("conflict")) result.failure("DEFAULT_METHOD_CONFLICT", "Child.value()", "outputsPublished=false");
+        else {
+            result.success();
+            result.contains("RESULT=" + (scenario.equals("subinterface") ? 6 : scenario.equals("single-default") ? 2 : 7));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"swap", "chain", "collision"})
+    void distinguishesUnsupportedIdentityReuseFromFinalCollisions(String scenario) throws Exception {
+        String first = "@love.crysh.mixinta.anno.TypedOverwrite(method=\"value(I)I\")public static int value(long x){return 10;}";
+        String second = scenario.equals("collision") ? "" : "@love.crysh.mixinta.anno.TypedOverwrite(method=\"value(J)I\")public static int value("
+                + (scenario.equals("swap") ? "int" : "double") + " x){return 20;}";
+        Result result = launch(Map.of(
+                SUBJECT, "package love.crysh.exp;public class Subject{public static int value(int x){return 1;}public static int value(long x){return 2;}}",
+                "love.crysh.exp.Main", "package love.crysh.exp;public class Main{public static void main(String[] args){System.out.println(\"BUSINESS_EXECUTED\");}}"),
+                Map.of("SubjectMixin", mixin("SubjectMixin", 1000, first + second)), List.of());
+        result.failure(scenario.equals("collision") ? "SIGNATURE_COLLISION" : "METHOD_IDENTITY_REUSE_NOT_IMPLEMENTED", "outputsPublished=false");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"static-argument", "uninitialized-receiver", "inherited-temporary", "inherited-handle", "inherited-condy", "initialized-alias", "null-argument"})
+    void validatesReferenceVerificationAndTemporaryAliases(String scenario) throws Exception {
+        boolean referenceArgument = scenario.equals("static-argument") || scenario.equals("null-argument");
+        boolean instance = scenario.equals("uninitialized-receiver") || scenario.equals("initialized-alias");
+        String parameters = referenceArgument ? "String value" : "";
+        String body = referenceArgument ? "return Subject.value(" + (scenario.equals("null-argument") ? "null" : "\"x\"") + ");"
+                : instance ? "Subject value=new Subject();Subject alias=value;return alias.value();" : "return Middle.value();";
+        Map<String, String> app = new LinkedHashMap<>();
+        app.put(SUBJECT, "package love.crysh.exp; public class Subject {public " + (instance ? "" : "static ") + "int value(" + parameters + "){return 1;}}");
+        app.put("love.crysh.exp.Middle", "package love.crysh.exp; public class Middle extends Subject {}");
+        app.put("love.crysh.exp.Caller", "package love.crysh.exp; public class Caller {public int anchor(){return 1;}public static int run(){" + body + "}}");
+        app.put("love.crysh.exp.Bootstrap", """
+                package love.crysh.exp; public class Bootstrap {
+                    public static Object constant(java.lang.invoke.MethodHandles.Lookup lookup,String name,Class<?> type,java.lang.invoke.MethodHandle handle){return handle;}
+                }
+                """);
+        app.put("love.crysh.exp.Main", """
+                package love.crysh.exp; public class Main {public static void main(String[] args){
+                    System.out.println("BUSINESS_EXECUTED");System.out.println("RESULT="+Caller.run());
+                }}
+                """);
+        String mutation;
+        if (scenario.equals("static-argument")) mutation = """
+                for(var instruction:method.instructions.toArray())if(instruction instanceof org.objectweb.asm.tree.LdcInsnNode){
+                    var extra=new org.objectweb.asm.tree.InsnList();
+                    extra.add(new org.objectweb.asm.tree.TypeInsnNode(org.objectweb.asm.Opcodes.NEW,"java/lang/Object"));
+                    extra.add(new org.objectweb.asm.tree.InsnNode(org.objectweb.asm.Opcodes.DUP));
+                    extra.add(new org.objectweb.asm.tree.MethodInsnNode(org.objectweb.asm.Opcodes.INVOKESPECIAL,"java/lang/Object","<init>","()V",false));
+                    method.instructions.insertBefore(instruction,extra);method.instructions.remove(instruction);
+                }
+                method.maxStack=2;
+                """;
+        else if (scenario.equals("uninitialized-receiver")) mutation = """
+                for(var instruction:method.instructions.toArray())if(instruction.getOpcode()==org.objectweb.asm.Opcodes.DUP
+                    ||instruction instanceof org.objectweb.asm.tree.MethodInsnNode call&&call.name.equals("<init>"))method.instructions.remove(instruction);
+                """;
+        else if (scenario.startsWith("inherited")) mutation = """
+                try{
+                    var field=love.crysh.mixinta.runtime.TypedOverwriteRuntime.class.getDeclaredField("prepared");field.setAccessible(true);
+                    var prepared=(love.crysh.mixinta.analysis.PreparedOverwrites)field.get(null);
+                    String staged=prepared.bindings().stream().filter(binding->binding.original().name().equals("value")).findFirst().orElseThrow().staged().name();
+                    for(var instruction:method.instructions.toArray())if(instruction instanceof org.objectweb.asm.tree.MethodInsnNode call&&call.name.equals("value")){
+                        if(%s){call.name=staged;continue;}
+                        Object constant=new org.objectweb.asm.Handle(org.objectweb.asm.Opcodes.H_INVOKESTATIC,"love/crysh/exp/Middle",staged,"()I",false);
+                        if(%s)constant=new org.objectweb.asm.ConstantDynamic("handle","Ljava/lang/invoke/MethodHandle;",
+                            new org.objectweb.asm.Handle(org.objectweb.asm.Opcodes.H_INVOKESTATIC,"love/crysh/exp/Bootstrap","constant",
+                                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;Ljava/lang/invoke/MethodHandle;)Ljava/lang/Object;",false),constant);
+                        method.instructions.insertBefore(call,new org.objectweb.asm.tree.LdcInsnNode(constant));
+                        method.instructions.set(call,new org.objectweb.asm.tree.MethodInsnNode(org.objectweb.asm.Opcodes.INVOKEVIRTUAL,"java/lang/invoke/MethodHandle","invokeExact","()I",false));
+                    }
+                }catch(ReflectiveOperationException failure){throw new RuntimeException(failure);}
+                """.formatted(scenario.equals("inherited-temporary"), scenario.equals("inherited-condy"));
+        else mutation = "";
+        String plugin = """
+                package fixture; public class Plugin implements org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin {
+                    public void onLoad(String name){}
+                    public String getRefMapperConfig(){return null;}
+                    public boolean shouldApplyMixin(String target,String mixin){return true;}
+                    public void acceptTargets(java.util.Set<String> own,java.util.Set<String> other){}
+                    public java.util.List<String> getMixins(){return null;}
+                    public void preApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){}
+                    public void postApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){
+                        if(!node.name.equals("love/crysh/exp/Caller"))return;
+                        for(var method:node.methods)if(method.name.equals("run")){%s}
+                    }
+                }
+                """.formatted(mutation);
+        Result result = launch(app, Map.of("SubjectMixin", mixin("SubjectMixin", 1000,
+                "@love.crysh.mixinta.anno.TypedOverwrite public " + (instance ? "final " : "static ") + "int value(" + parameters + "){return 2;}"),
+                "CallerMixin", "package fixture.mixin;@org.spongepowered.asm.mixin.Mixin(targets=\"love.crysh.exp.Caller\",remap=false)public class CallerMixin{@love.crysh.mixinta.anno.TypedOverwrite public final int anchor(){return 2;}}"),
+                List.of(), Map.of("fixture.Plugin", plugin));
+        if (scenario.equals("static-argument") || scenario.equals("uninitialized-receiver")) result.failure("INVALID_CALLER_BYTECODE", "Caller.run()", "outputsPublished=false");
+        else {
+            result.success();
+            result.contains("RESULT=2");
+        }
+        assertFalse(result.log().contains("NoSuchMethodError"), result.log());
+        assertFalse(result.log().contains("Caused by: java.lang.VerifyError"), result.log());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"special-invalid", "special-valid", "special-inherited", "interface-static", "interface-handle", "interface-condy", "interface-valid", "virtual-object", "virtual-valid"})
+    void validatesInvocationSemanticsBeforePublication(String scenario) throws Exception {
+        Map<String, String> app = new LinkedHashMap<>();
+        Map<String, String> mixins = new LinkedHashMap<>();
+        Map<String, String> helpers = new LinkedHashMap<>();
+        String mutation;
+        String entry;
+        if (scenario.startsWith("special")) {
+            app.put("love.crysh.exp.Pos", "package love.crysh.exp;public record Pos(long value){public long asLong(){return value;}}");
+            app.put("love.crysh.exp.A", "package love.crysh.exp;public class A{public java.util.Queue<Long> make(){var q=new java.util.ArrayDeque<Long>();q.add(new Pos(12).asLong());return q;}}");
+            app.put("love.crysh.exp.B", "package love.crysh.exp;public class B extends A{" + (scenario.equals("special-inherited") ? "" : """
+                    public java.util.Queue<Long> make(){var q=new java.util.ArrayDeque<Long>();q.add(%s);return q;}
+                    """.formatted(scenario.equals("special-valid") ? "new Pos(42).asLong()" : "42L")) + "}");
+            app.put("love.crysh.exp.Caller", "package love.crysh.exp;public class Caller extends B{public int run(){return Subject.lookup(super.make().poll());}}");
+            app.put(SUBJECT, "package love.crysh.exp;public class Subject{public static int lookup(long value){return (int)value;}}");
+            mixins.put("SubjectMixin", mixin("SubjectMixin", 1000, """
+                    @love.crysh.mixinta.anno.TypedOverwrite(method="lookup(J)I",parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0,rules=fixture.Rules.class))
+                    public static int lookup(love.crysh.exp.Pos value){return (int)value.value();}
+                    """));
+            mixins.put("AMixin", """
+                    package fixture.mixin;@org.spongepowered.asm.mixin.Mixin(targets="love.crysh.exp.A",remap=false)public class AMixin{
+                        @love.crysh.mixinta.anno.TypedOverwrite public java.util.Queue<Long> make(){
+                            var q=new java.util.ArrayDeque<Long>();q.add(new love.crysh.exp.Pos(12).asLong());return q;
+                        }
+                    }
+                    """);
+            mixins.put("CallerMixin", "package fixture.mixin;@org.spongepowered.asm.mixin.Mixin(targets=\"love.crysh.exp.Caller\",remap=false)public class CallerMixin{}");
+            helpers.put("fixture.Rules", """
+                    package fixture;public class Rules{
+                        @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,method="love.crysh.exp.Pos.asLong()J")
+                        public static love.crysh.exp.Pos keep(love.crysh.exp.Pos value){return value;}
+                        @love.crysh.mixinta.anno.TypeRule(love.crysh.mixinta.anno.TypeRule.Kind.READ)
+                        public static love.crysh.exp.Pos read(love.crysh.exp.Pos value){return java.util.Objects.requireNonNull(value);}
+                    }
+                    """);
+            mutation = "for(var instruction:method.instructions)if(instruction instanceof org.objectweb.asm.tree.MethodInsnNode call&&call.name.equals(\"make\"))call.owner=\"love/crysh/exp/A\";";
+            entry = "new Caller().run()";
+        } else if (scenario.startsWith("interface")) {
+            app.put(SUBJECT, "package love.crysh.exp;public interface Subject{static int value(){return 1;}}");
+            app.put("love.crysh.exp.Middle", "package love.crysh.exp;public interface Middle extends Subject{}");
+            app.put("love.crysh.exp.Caller", "package love.crysh.exp;public class Caller{public int anchor(){return 1;}public static int run(){return Subject.value();}}");
+            mixins.put("SubjectMixin", "package fixture.mixin;@org.spongepowered.asm.mixin.Mixin(targets=\"love.crysh.exp.Subject\",remap=false)public interface SubjectMixin{@love.crysh.mixinta.anno.TypedOverwrite static int value(){return 2;}}");
+            mixins.put("CallerMixin", "package fixture.mixin;@org.spongepowered.asm.mixin.Mixin(targets=\"love.crysh.exp.Caller\",remap=false)public class CallerMixin{@love.crysh.mixinta.anno.TypedOverwrite public final int anchor(){return 2;}}");
+            if (scenario.equals("interface-handle") || scenario.equals("interface-condy")) {
+                mutation = """
+                        Object constant=new org.objectweb.asm.Handle(org.objectweb.asm.Opcodes.H_INVOKESTATIC,"love/crysh/exp/Middle","value","()I",true);
+                        if(%s)constant=new org.objectweb.asm.ConstantDynamic("nested","Ljava/lang/Object;",
+                            new org.objectweb.asm.Handle(org.objectweb.asm.Opcodes.H_INVOKESTATIC,"java/lang/invoke/ConstantBootstraps","nullConstant",
+                                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;",false),constant);
+                        var extra=new org.objectweb.asm.tree.InsnList();extra.add(new org.objectweb.asm.tree.LdcInsnNode(constant));
+                        extra.add(new org.objectweb.asm.tree.InsnNode(org.objectweb.asm.Opcodes.POP));method.instructions.insert(extra);
+                        """.formatted(scenario.equals("interface-condy"));
+            } else mutation = scenario.equals("interface-valid") ? "" : "for(var instruction:method.instructions)if(instruction instanceof org.objectweb.asm.tree.MethodInsnNode call&&call.name.equals(\"value\"))call.owner=\"love/crysh/exp/Middle\";";
+            entry = "Caller.run()";
+        } else {
+            app.put(SUBJECT, "package love.crysh.exp;public class Subject{public int value(){return 1;}}");
+            app.put("love.crysh.exp.Caller", "package love.crysh.exp;public class Caller{public static int run(){return new Subject().value();}}");
+            mixins.put("SubjectMixin", mixin("SubjectMixin", 1000, "@love.crysh.mixinta.anno.TypedOverwrite public final int value(){return 2;}"));
+            mixins.put("CallerMixin", "package fixture.mixin;@org.spongepowered.asm.mixin.Mixin(targets=\"love.crysh.exp.Caller\",remap=false)public class CallerMixin{}");
+            mutation = scenario.equals("virtual-valid") ? "" : "for(var instruction:method.instructions){if(instruction instanceof org.objectweb.asm.tree.TypeInsnNode type&&type.getOpcode()==org.objectweb.asm.Opcodes.NEW)type.desc=\"java/lang/Object\";if(instruction instanceof org.objectweb.asm.tree.MethodInsnNode call&&call.name.equals(\"<init>\"))call.owner=\"java/lang/Object\";}";
+            entry = "Caller.run()";
+        }
+        app.put("love.crysh.exp.Main", """
+                package love.crysh.exp;public class Main{public static void main(String[] args){
+                    System.out.println("BUSINESS_EXECUTED");System.out.println("RESULT="+%s);
+                }}
+                """.formatted(entry));
+        helpers.put("fixture.Plugin", """
+                package fixture;public class Plugin implements org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin{
+                    public void onLoad(String name){}
+                    public String getRefMapperConfig(){return null;}
+                    public boolean shouldApplyMixin(String target,String mixin){return true;}
+                    public void acceptTargets(java.util.Set<String> own,java.util.Set<String> other){}
+                    public java.util.List<String> getMixins(){return null;}
+                    public void preApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){}
+                    public void postApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){
+                        if(!node.name.equals("love/crysh/exp/Caller"))return;
+                        for(var method:node.methods)if(method.name.equals("run")){%s}
+                    }
+                }
+                """.formatted(mutation));
+        Result result = launch(app, mixins, List.of(), helpers);
+        if (scenario.equals("special-invalid")) {
+            result.failure("MISSING_PRODUCER_RULE", "B.make()", "outputsPublished=false");
+        } else if (scenario.equals("virtual-object")) {
+            result.failure("INVALID_CALLER_BYTECODE", "Caller.run()", "outputsPublished=false");
+        } else if (scenario.startsWith("interface") && !scenario.equals("interface-valid")) {
+            result.failure("INVALID_INVOCATION_FORM", "Middle.value()I", "outputsPublished=false");
+        } else {
+            result.success();
+            result.contains("RESULT=" + (scenario.equals("special-valid") ? 42 : scenario.equals("special-inherited") ? 12 : 2));
+        }
+        assertFalse(result.log().contains("ClassCastException"), result.log());
+        assertFalse(result.log().contains("NoSuchMethodError"), result.log());
+        assertFalse(result.log().contains("VerifyError"), result.log());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"primitive", "reference", "hidden-overload"})
+    void usesAccessibleInheritedOwnersForMigratedMethods(String scenario) throws Exception {
+        boolean reference = scenario.equals("reference");
+        Map<String, String> app = Map.of(
+                "love.crysh.exp.Parent", "package love.crysh.exp; class Parent {public static int value("
+                        + (reference ? "long" : "int") + " x){return (int)x;}}",
+                SUBJECT, "package love.crysh.exp; public class Subject extends Parent {"
+                        + (scenario.equals("hidden-overload") ? "public static int value(double x){return 99;}" : "") + "}",
+                "love.crysh.exp.Pos", "package love.crysh.exp; public record Pos(long value){public long asLong(){return value;}}",
+                "caller.Caller", "package caller; public class Caller {public static int run(){return love.crysh.exp.Subject.value("
+                        + (reference ? "new love.crysh.exp.Pos(3).asLong()" : "3") + ");}}",
+                "love.crysh.exp.Main", """
+                        package love.crysh.exp; public class Main {public static void main(String[] args){
+                            System.out.println("BUSINESS_EXECUTED");
+                            System.out.println("RESULT="+caller.Caller.run());
+                        }}
+                        """);
+        String rules = """
+                package fixture; public class Rules {
+                    @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE, method="love.crysh.exp.Pos.asLong()J")
+                    public static love.crysh.exp.Pos keep(love.crysh.exp.Pos value){return value;}
+                    @love.crysh.mixinta.anno.TypeRule(love.crysh.mixinta.anno.TypeRule.Kind.READ)
+                    public static love.crysh.exp.Pos read(love.crysh.exp.Pos value){return java.util.Objects.requireNonNull(value);}
+                }
+                """;
+        String mixin = """
+                package fixture.mixin;
+                @org.spongepowered.asm.mixin.Mixin(targets="love.crysh.exp.Parent", remap=false)
+                public class ParentMixin {
+                    @love.crysh.mixinta.anno.TypedOverwrite(method="value(%s)I"%s)
+                    public static int value(%s x){return %s+1;}
+                }
+                """.formatted(reference ? "J" : "I", reference
+                        ? ", parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0,rules=fixture.Rules.class)" : "",
+                        reference ? "love.crysh.exp.Pos" : "double", reference ? "(int)x.value()" : "(int)x");
+        Result result = launch(app, Map.of("ParentMixin", mixin), List.of(), Map.of("fixture.Rules", rules));
+        if (scenario.equals("hidden-overload")) {
+            result.failure("INVALID_INVOCATION_FORM", "inaccessible owner love/crysh/exp/Parent", "Caller.run()", "outputsPublished=false");
+        } else {
+            result.success();
+            result.contains("RESULT=4");
+        }
+        assertFalse(result.log().contains("IllegalAccessError"), result.log());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"unrelated", "receiver", "handle", "condy", "indirect-interface", "super", "direct-interface"})
+    void validatesSpecialInvocationContextsBeforePublication(String scenario) throws Exception {
+        boolean isInterface = scenario.endsWith("interface");
+        boolean legal = scenario.equals("super") || scenario.equals("direct-interface");
+        Map<String, String> app = new LinkedHashMap<>();
+        app.put(SUBJECT, "package love.crysh.exp; public " + (isInterface ? "interface" : "class") + " Subject {"
+                + (isInterface ? "default" : "public") + " int value(){return 1;}}");
+        app.put("love.crysh.exp.Middle", "package love.crysh.exp; public interface Middle extends "
+                + (isInterface ? "Subject" : "java.io.Serializable") + " {}");
+        String inheritance = isInterface ? "implements " + (legal ? "Subject" : "Middle")
+                : scenario.equals("receiver") || legal ? "extends Subject" : "";
+        String body = legal ? (isInterface ? "Subject.super" : "super") + ".value()"
+                : "new " + (isInterface ? "Caller" : "Subject") + "().value()";
+        app.put("love.crysh.exp.Caller", "package love.crysh.exp; public class Caller " + inheritance + " {"
+                + "public int anchor(){return 1;} public int invoke(){return " + body + ";}"
+                + "public static int run(){return new Caller().invoke();}}");
+        app.put("love.crysh.exp.Main", """
+                package love.crysh.exp; public class Main {public static void main(String[] args){
+                    System.out.println("BUSINESS_EXECUTED");
+                    System.out.println("RESULT="+Caller.run());
+                }}
+                """);
+        String callerMixin = """
+                package fixture.mixin; @org.spongepowered.asm.mixin.Mixin(targets="love.crysh.exp.Caller", remap=false)
+                public class CallerMixin {
+                    @love.crysh.mixinta.anno.TypedOverwrite public final int anchor(){return 2;}
+                }
+                """;
+        String plugin = """
+                package fixture; public class Plugin implements org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin {
+                    public void onLoad(String name){}
+                    public String getRefMapperConfig(){return null;}
+                    public boolean shouldApplyMixin(String target,String mixin){return true;}
+                    public void acceptTargets(java.util.Set<String> own,java.util.Set<String> other){}
+                    public java.util.List<String> getMixins(){return null;}
+                    public void preApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){}
+                    public void postApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){
+                        if(!node.name.equals("love/crysh/exp/Caller") || %s)return;
+                        for(var method:node.methods)if(method.name.equals("invoke")){
+                            if(%s){
+                                Object constant=new org.objectweb.asm.Handle(org.objectweb.asm.Opcodes.H_INVOKESPECIAL,
+                                        "love/crysh/exp/Subject","value","()I",false);
+                                if(%s)constant=new org.objectweb.asm.ConstantDynamic("nested","Ljava/lang/Object;",
+                                        new org.objectweb.asm.Handle(org.objectweb.asm.Opcodes.H_INVOKESTATIC,
+                                                "java/lang/invoke/ConstantBootstraps","nullConstant",
+                                                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;",false),constant);
+                                var extra=new org.objectweb.asm.tree.InsnList();
+                                extra.add(new org.objectweb.asm.tree.LdcInsnNode(constant));
+                                extra.add(new org.objectweb.asm.tree.InsnNode(org.objectweb.asm.Opcodes.POP));
+                                method.instructions.insert(extra);
+                            }else{
+                                for(var instruction:method.instructions)if(instruction instanceof org.objectweb.asm.tree.MethodInsnNode call && call.name.equals("value")){
+                                    call.owner="love/crysh/exp/Subject";
+                                    call.setOpcode(org.objectweb.asm.Opcodes.INVOKESPECIAL);
+                                    call.itf=%s;
+                                }
+                            }
+                        }
+                    }
+                }
+                """.formatted(legal, scenario.equals("handle") || scenario.equals("condy"), scenario.equals("condy"), isInterface);
+        String subjectMixin = mixin("SubjectMixin", 1000,
+                "@love.crysh.mixinta.anno.TypedOverwrite public " + (isInterface ? "default " : "") + "int value(){return 2;}");
+        if (isInterface) subjectMixin = subjectMixin.replace("public class SubjectMixin", "public interface SubjectMixin");
+        Result result = launch(app, Map.of("SubjectMixin", subjectMixin, "CallerMixin", callerMixin),
+                List.of(), Map.of("fixture.Plugin", plugin));
+        if (legal) {
+            result.success();
+            result.contains("RESULT=2");
+        } else {
+            result.failure("INVALID_INVOCATION_FORM", "invokespecial", "Caller.invoke()", "outputsPublished=false");
+        }
+        assertFalse(result.log().contains("VerifyError"), result.log());
+    }
+
+    @Test
+    void rejectsNewFinalWithAnExistingSubclassOverrideBeforePublication() throws Exception {
+        Result result = launch(Map.of(
+                SUBJECT, "package love.crysh.exp; public class Subject {public int value(){return 1;}}",
+                "love.crysh.exp.Child", "package love.crysh.exp; public class Child extends Subject {public int value(){return 3;}}",
+                "love.crysh.exp.Main", """
+                        package love.crysh.exp; public class Main {public static void main(String[] args){
+                            System.out.println("BUSINESS_EXECUTED");
+                            System.out.println("RESULT="+new Child().value());
+                        }}
+                        """), Map.of("SubjectMixin", mixin("SubjectMixin", 1000,
+                "@love.crysh.mixinta.anno.TypedOverwrite public final int value(){return 2;}")), List.of());
+        result.failure("FINAL_OVERRIDE_CONFLICT", "Child.value()", "love/crysh/exp/Subject.value()I");
+        assertFalse(result.log().contains("IncompatibleClassChangeError"), result.log());
+    }
+
+    @Test
+    void protectsNewFinalFromLateDefinedSubclassOverrides() throws Exception {
+        Path late = compile("late", Map.of(SUBJECT,
+                "package love.crysh.exp; public class Subject {public int value(){return 1;}}",
+                "love.crysh.exp.LateChild", "package love.crysh.exp; public class LateChild extends Subject {public int value(){return 3;}}"), List.of());
+        byte[] child = Files.readAllBytes(late.resolve("love/crysh/exp/LateChild.class"));
+        Result result = launch(Map.of(SUBJECT, "package love.crysh.exp; public class Subject {public int value(){return 1;}}",
+                "love.crysh.exp.Main", """
+                        package love.crysh.exp; public class Main {public static void main(String[] args)throws Exception{
+                            System.out.println("BUSINESS_EXECUTED");
+                            if(new Subject().value()!=2)throw new AssertionError("Wrong overwritten result");
+                            if(!java.lang.reflect.Modifier.isFinal(Subject.class.getMethod("value").getModifiers()))throw new AssertionError("Lost final");
+                            try(var stream=Main.class.getClassLoader().getResourceAsStream("fixture/late.bin")){
+                                try{
+                                    java.lang.invoke.MethodHandles.lookup().defineClass(stream.readAllBytes());
+                                    throw new AssertionError("Late override was accepted");
+                                }catch(LinkageError expected){}
+                            }
+                            var runtime=love.crysh.mixinta.runtime.TypedOverwriteRuntime.class;
+                            var field=runtime.getDeclaredField("failure");field.setAccessible(true);
+                            Object failure=field.get(null);
+                            var getCause=failure.getClass().getDeclaredMethod("cause");getCause.setAccessible(true);
+                            Throwable original=(Throwable)getCause.invoke(failure);
+                            if(!original.getMessage().contains("FINAL_OVERRIDE_CONFLICT"))throw new AssertionError(original);
+                            try{
+                                love.crysh.mixinta.runtime.TypedOverwriteRuntime.initialize();
+                                throw new AssertionError("Retained failure was ignored");
+                            }catch(IllegalStateException expected){
+                                if(expected.getCause()!=original)throw new AssertionError("Cause identity changed",expected);
+                            }
+                            System.out.println("LATE_FINAL_OVERRIDE_REJECTED_AND_RETAINED");
+                        }}
+                        """), Map.of("SubjectMixin", mixin("SubjectMixin", 1000,
+                "@love.crysh.mixinta.anno.TypedOverwrite public final int value(){return 2;}")),
+                List.of(), Map.of(), Map.of("fixture/late.bin", child));
+        result.success();
+        result.contains("LATE_FINAL_OVERRIDE_REJECTED_AND_RETAINED");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"unchanged", "primitive", "handle"})
+    void rejectsWrongInvocationFormsAfterOrdinaryMixin(String scenario) throws Exception {
+        String plugin = """
+                package fixture; public class Plugin implements org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin {
+                    public void onLoad(String name){}
+                    public String getRefMapperConfig(){return null;}
+                    public boolean shouldApplyMixin(String target,String mixin){return true;}
+                    public void acceptTargets(java.util.Set<String> own,java.util.Set<String> other){}
+                    public java.util.List<String> getMixins(){return null;}
+                    public void preApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){}
+                    public void postApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){
+                        for(var method:node.methods)if(method.name.equals("run")){
+                            if(%s){
+                                var extra=new org.objectweb.asm.tree.InsnList();
+                                extra.add(new org.objectweb.asm.tree.LdcInsnNode(new org.objectweb.asm.Handle(
+                                        org.objectweb.asm.Opcodes.H_INVOKEVIRTUAL,node.name,"value","(I)I",false)));
+                                extra.add(new org.objectweb.asm.tree.InsnNode(org.objectweb.asm.Opcodes.POP));
+                                method.instructions.insert(extra);
+                            }else{
+                                for(var instruction:method.instructions.toArray()){
+                                    if(instruction.getOpcode()==org.objectweb.asm.Opcodes.POP)method.instructions.remove(instruction);
+                                    if(instruction instanceof org.objectweb.asm.tree.MethodInsnNode call&&call.name.equals("value")){
+                                        call.setOpcode(org.objectweb.asm.Opcodes.INVOKEVIRTUAL);
+                                    }
+                                }
+                            }
+                            System.out.println("PLUGIN_CHANGED_INVOCATION_FORM");
+                        }
+                    }
+                }
+                """.formatted(scenario.equals("handle"));
+        Result result = launch(Map.of(SUBJECT, """
+                package love.crysh.exp; public class Subject {
+                    public static int value(int x){return x;}
+                    public static int run(){return new Subject().value(3);}
+                }
+                """, "love.crysh.exp.Main", """
+                package love.crysh.exp; public class Main {public static void main(String[] args){
+                    System.out.println("BUSINESS_EXECUTED"); System.out.println(Subject.run());
+                }}
+                """), Map.of("SubjectMixin", mixin("SubjectMixin", 1000,
+                "@love.crysh.mixinta.anno.TypedOverwrite public static int value("
+                        + (scenario.equals("unchanged") ? "int" : "double") + " x){return (int)x+1;}")),
+                List.of(), Map.of("fixture.Plugin", plugin));
+        result.failure("PLUGIN_CHANGED_INVOCATION_FORM", "INVALID_INVOCATION_FORM", "static/instance mismatch");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"transform", "bytes", "node"})
+    void reusesClassesGeneratedBeforeBatchCaptureAcrossNormalApis(String scenario) throws Exception {
+        String plugin = """
+                package fixture; public class Plugin implements org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin {
+                    public void onLoad(String name){}
+                    public String getRefMapperConfig(){return null;}
+                    public boolean shouldApplyMixin(String target,String mixin){return true;}
+                    public void acceptTargets(java.util.Set<String> own,java.util.Set<String> other){}
+                    public java.util.List<String> getMixins(){return null;}
+                    public void preApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){}
+                    public void postApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo owner){
+                        try{
+                            var environment=org.spongepowered.asm.mixin.MixinEnvironment.getCurrentEnvironment();
+                            var transformer=(org.spongepowered.asm.mixin.transformer.IMixinTransformer)environment.getActiveTransformer();
+                            var registry=transformer.getExtensions().getSyntheticClassRegistry();
+                            var classes=registry.getClass().getDeclaredField("classes");classes.setAccessible(true);
+                            for(Object value:java.util.List.copyOf(((java.util.Map<?,?>)classes.get(registry)).values())){
+                                var info=(org.spongepowered.asm.service.ISyntheticClassInfo)value;
+                                if(info.getMixin()==null||!info.getMixin().getClassName().equals(owner.getClassName()))continue;
+                                String api="%s";
+                                if(api.equals("node")){
+                                    var generated=new org.objectweb.asm.tree.ClassNode();
+                                    if(!transformer.generateClass(environment,info.getClassName(),generated))throw new AssertionError("Missing node");
+                                    generated.methods.clear();
+                                    generated=new org.objectweb.asm.tree.ClassNode();
+                                    if(!transformer.generateClass(environment,info.getClassName(),generated)||generated.methods.isEmpty())throw new AssertionError("Mutated cache");
+                                }else{
+                                    byte[] first=api.equals("transform")?transformer.transformClassBytes(info.getClassName(),info.getClassName(),null)
+                                            :transformer.generateClass(environment,info.getClassName());
+                                    if(first==null)throw new AssertionError("Missing bytes");
+                                    byte[] expected=first.clone();first[0]=0;
+                                    byte[] repeated=transformer.generateClass(environment,info.getClassName());
+                                    if(!java.util.Arrays.equals(expected,repeated))throw new AssertionError("Mutated byte cache");
+                                }
+                                var count=value.getClass().getDeclaredField("loadCounter");count.setAccessible(true);
+                                if(count.getInt(value)!=1)throw new AssertionError("Repeated plugin generation "+count.getInt(value));
+                                System.out.println("PLUGIN_GENERATION_COUNT="+count.getInt(value));
+                            }
+                        }catch(ReflectiveOperationException failure){throw new RuntimeException(failure);}
+                    }
+                }
+                """.formatted(scenario);
+        Result result = launch(Map.of(SUBJECT, "package love.crysh.exp; public class Subject {public static int value(){return 1;}}",
+                "love.crysh.exp.Main", """
+                        package love.crysh.exp; public class Main {public static void main(String[] args)throws Exception{
+                            System.out.println("BUSINESS_EXECUTED");
+                            System.out.println("RESULT="+Subject.class.getMethod("generated").invoke(new Subject()));
+                            var transformer=(org.spongepowered.asm.mixin.transformer.IMixinTransformer)
+                                    org.spongepowered.asm.mixin.MixinEnvironment.getCurrentEnvironment().getActiveTransformer();
+                            var registry=transformer.getExtensions().getSyntheticClassRegistry();
+                            var classes=registry.getClass().getDeclaredField("classes");classes.setAccessible(true);
+                            for(Object value:((java.util.Map<?,?>)classes.get(registry)).values()){
+                                var info=(org.spongepowered.asm.service.ISyntheticClassInfo)value;
+                                if(info.getMixin()==null||!info.getMixin().getClassName().equals("fixture.mixin.SubjectMixin"))continue;
+                                var generated=new org.objectweb.asm.tree.ClassNode();
+                                if(!transformer.generateClass(org.spongepowered.asm.mixin.MixinEnvironment.getCurrentEnvironment(),info.getClassName(),generated))throw new AssertionError("Missing published node");
+                                var count=value.getClass().getDeclaredField("loadCounter");count.setAccessible(true);
+                                if(count.getInt(value)!=1)throw new AssertionError("Repeated final generation "+count.getInt(value));
+                                System.out.println("FINAL_GENERATION_COUNT="+count.getInt(value));
+                            }
+                        }}
+                        """), Map.of("SubjectMixin", mixin("SubjectMixin", 1000, """
+                @love.crysh.mixinta.anno.TypedOverwrite public static int value(){return 2;}
+                public int generated(){return new java.util.function.IntSupplier(){public int getAsInt(){return 7;}}.getAsInt();}
+                """)), List.of(), Map.of("fixture.Plugin", plugin));
+        result.success();
+        result.contains("PLUGIN_GENERATION_COUNT=1", "RESULT=7", "FINAL_GENERATION_COUNT=1");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void preservesMergedImplementationBehaviorFlags(boolean initiallySynchronized) throws Exception {
+        Map<String, String> app = Map.of(SUBJECT,
+                "package love.crysh.exp; public class Subject{public static final int value(){return 1;}}",
+                "love.crysh.exp.Main", """
+                        package love.crysh.exp; public class Main {
+                            public static void main(String[] args)throws Exception {
+                                System.out.println("BUSINESS_EXECUTED");
+                                System.out.println("RESULT="+Subject.value());
+                                var method=Subject.class.getDeclaredMethod("value");
+                                System.out.println("SYNCHRONIZED="+java.lang.reflect.Modifier.isSynchronized(method.getModifiers()));
+                                if(!java.lang.reflect.Modifier.isFinal(method.getModifiers()))throw new AssertionError("Lost target final");
+                                if(method.isSynthetic())throw new AssertionError("Temporary synthetic remains");
+                            }
+                        }
+                        """);
+        String plugin = """
+                package fixture;
+                public class Plugin implements org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin {
+                    public void onLoad(String name){}
+                    public String getRefMapperConfig(){return null;}
+                    public boolean shouldApplyMixin(String target,String mixin){return true;}
+                    public void acceptTargets(java.util.Set<String> own,java.util.Set<String> other){}
+                    public java.util.List<String> getMixins(){return null;}
+                    public void preApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){}
+                    public void postApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){
+                        for(var method:node.methods)if(method.name.startsWith("mixinta$overwrite$")){
+                            method.access^=org.objectweb.asm.Opcodes.ACC_SYNCHRONIZED;
+                            System.out.println("PLUGIN_SYNCHRONIZED="+((method.access&org.objectweb.asm.Opcodes.ACC_SYNCHRONIZED)!=0));
+                        }
+                    }
+                }
+                """;
+        Result result = launch(app, Map.of("SubjectMixin", mixin("SubjectMixin", 1000,
+                "@love.crysh.mixinta.anno.TypedOverwrite public static " + (initiallySynchronized ? "synchronized " : "")
+                        + "int value(){return 2;}")), List.of(), Map.of("fixture.Plugin", plugin));
+        result.success();
+        result.contains("RESULT=2", "PLUGIN_SYNCHRONIZED=" + !initiallySynchronized, "\nSYNCHRONIZED=" + !initiallySynchronized);
+    }
+
+    @Test
+    void rejectsMetadataRenameBetweenValidationAndApplication() throws Exception {
+        String plugin = """
+                package fixture;
+                public class Plugin implements org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin {
+                    public void onLoad(String name){
+                        var environment=org.spongepowered.asm.mixin.MixinEnvironment.getCurrentEnvironment();
+                        var transformer=(org.spongepowered.asm.mixin.transformer.IMixinTransformer)environment.getActiveTransformer();
+                        var extensions=(org.spongepowered.asm.mixin.transformer.ext.Extensions)transformer.getExtensions();
+                        extensions.add(new org.spongepowered.asm.mixin.transformer.ext.IExtension(){
+                            public boolean checkActive(org.spongepowered.asm.mixin.MixinEnvironment env){return true;}
+                            public void preApply(org.spongepowered.asm.mixin.transformer.ext.ITargetClassContext context){
+                                if(!context.getClassNode().name.equals("love/crysh/exp/Subject"))return;
+                                var metadata=org.spongepowered.asm.mixin.transformer.ClassInfo.forName("fixture/mixin/SubjectMixin");
+                                var member=metadata.findMethod("div","(II)I",15);
+                                if(!member.getName().startsWith("mixinta$overwrite$"))throw new AssertionError("Missing validation projection");
+                                member.renameTo("external$name");
+                                System.out.println("METADATA_RENAMED_BEFORE_APPLICATION");
+                            }
+                            public void postApply(org.spongepowered.asm.mixin.transformer.ext.ITargetClassContext context){}
+                            public void export(org.spongepowered.asm.mixin.MixinEnvironment env,String name,boolean force,org.objectweb.asm.tree.ClassNode node){}
+                        });
+                    }
+                    public String getRefMapperConfig(){return null;}
+                    public boolean shouldApplyMixin(String target,String mixin){return true;}
+                    public void acceptTargets(java.util.Set<String> own,java.util.Set<String> other){}
+                    public java.util.List<String> getMixins(){return null;}
+                    public void preApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){}
+                    public void postApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){}
+                }
+                """;
+        Result result = launch(application("public static int div(int a,int b){return a/b;}",
+                "System.out.println(Caller.run());"), Map.of("SubjectMixin", mixin("SubjectMixin", 1000,
+                TYPED + " public static int div(int a,int b){return a-b;}")), List.of(), Map.of("fixture.Plugin", plugin));
+        result.failure("METADATA_RENAMED_BEFORE_APPLICATION", "DECLARATION_CURRENT_IDENTITY_CHANGED", "actual=external$name");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"nest", "invocation", "virtual-receiver", "static-argument", "uninitialized-receiver", "default-conflict",
+            "default-access-protected", "default-access-package", "default-abstract"})
+    void retainsLateGeneratedDefinitionFailuresAndRejectsFurtherParticipants(String scenario) throws Exception {
+        boolean defaultConflict = scenario.equals("default-conflict");
+        boolean defaultAccess = scenario.startsWith("default-access");
+        boolean defaultAbstract = scenario.equals("default-abstract");
+        boolean interfaceTarget = defaultConflict || defaultAccess || defaultAbstract;
+        String failureCode = defaultAbstract ? "DEFAULT_METHOD_ABSTRACT_CONFLICT" : defaultAccess ? "DEFAULT_METHOD_ACCESS_CONFLICT"
+                : defaultConflict ? "DEFAULT_METHOD_CONFLICT" : "GENERATED_NORMALIZATION_FAILED";
+        boolean instance = scenario.equals("virtual-receiver") || scenario.equals("uninitialized-receiver");
+        boolean argument = scenario.equals("static-argument");
+        String parameter = argument ? "String value" : "";
+        Map<String, String> app = Map.of(SUBJECT,
+                interfaceTarget ? "package love.crysh.exp;public interface Subject{private int value(){return 1;}}"
+                        : "package love.crysh.exp; public class Subject{public " + (instance ? "" : "static ") + "int value(" + parameter + "){return 1;}}",
+                "love.crysh.exp.Other", "package love.crysh.exp;public interface Other{default int value(){return 77;}}",
+                "love.crysh.exp.Base", defaultAbstract ? "package love.crysh.exp;public abstract class Base {public abstract int value();}"
+                        : "package love.crysh.exp;public class Base {"
+                        + (scenario.equals("default-access-package") ? "" : "protected ") + "int value(){return 7;}}",
+                "love.crysh.exp.Main", """
+                        package love.crysh.exp;
+                        public class Main {
+                            public static void main(String[] args)throws Exception {
+                                System.out.println("BUSINESS_EXECUTED");
+                                var transformer=(org.spongepowered.asm.mixin.transformer.IMixinTransformer)
+                                        org.spongepowered.asm.mixin.MixinEnvironment.getCurrentEnvironment().getActiveTransformer();
+                                var extensions=(org.spongepowered.asm.mixin.transformer.ext.Extensions)transformer.getExtensions();
+                                var registry=extensions.getSyntheticClassRegistry();
+                                var register=registry.getClass().getDeclaredMethod("registerSyntheticClass",org.spongepowered.asm.service.ISyntheticClassInfo.class);
+                                register.setAccessible(true);
+                                register.invoke(registry,new org.spongepowered.asm.service.ISyntheticClassInfo(){
+                                    public org.spongepowered.asm.mixin.extensibility.IMixinInfo getMixin(){return null;}
+                                    public String getName(){return "love/crysh/exp/GeneratedLate";}
+                                    public String getClassName(){return "love.crysh.exp.GeneratedLate";}
+                                    public boolean isLoaded(){return false;}
+                                });
+                                extensions.add(new org.spongepowered.asm.mixin.transformer.ext.IClassGenerator(){
+                                    public String getName(){return "late-test-generator";}
+                                    public boolean generate(String name,org.objectweb.asm.tree.ClassNode node){
+                                        if(!name.equals("love.crysh.exp.GeneratedLate"))return false;
+                                        node.version=org.objectweb.asm.Opcodes.V25;
+                                        node.access=org.objectweb.asm.Opcodes.ACC_PUBLIC|org.objectweb.asm.Opcodes.ACC_SUPER;
+                                        node.name="love/crysh/exp/GeneratedLate";
+                                        node.superName="%s";
+                                        if(%s){
+                                            node.interfaces.add("love/crysh/exp/Subject");
+                                            if(%s)node.interfaces.add("love/crysh/exp/Other");
+                                        }else if(%s){
+                                            node.nestHostClass="love/crysh/exp/Subject";
+                                        }else{
+                                            var method=new org.objectweb.asm.tree.MethodNode(org.objectweb.asm.Opcodes.ACC_PUBLIC|org.objectweb.asm.Opcodes.ACC_STATIC,
+                                                    "run","()I",null,null);
+                                            if(%s){
+                                                method.instructions.add(new org.objectweb.asm.tree.TypeInsnNode(org.objectweb.asm.Opcodes.NEW,"%s"));
+                                                if(%s){
+                                                    method.instructions.add(new org.objectweb.asm.tree.InsnNode(org.objectweb.asm.Opcodes.DUP));
+                                                    method.instructions.add(new org.objectweb.asm.tree.MethodInsnNode(org.objectweb.asm.Opcodes.INVOKESPECIAL,"java/lang/Object","<init>","()V",false));
+                                                }
+                                            }else method.instructions.add(new org.objectweb.asm.tree.InsnNode(org.objectweb.asm.Opcodes.ACONST_NULL));
+                                            method.instructions.add(new org.objectweb.asm.tree.MethodInsnNode(org.objectweb.asm.Opcodes.%s,
+                                                    "love/crysh/exp/Subject","value","%s",false));
+                                            method.instructions.add(new org.objectweb.asm.tree.InsnNode(org.objectweb.asm.Opcodes.IRETURN));
+                                            method.maxStack=2;
+                                            node.methods.add(method);
+                                        }
+                                        return true;
+                                    }
+                                });
+                                try {
+                                    Class.forName("love.crysh.exp.GeneratedLate",true,Main.class.getClassLoader());
+                                    throw new AssertionError("Generated definition succeeded");
+                                } catch(LinkageError expected){}
+                                var runtime=love.crysh.mixinta.runtime.TypedOverwriteRuntime.class;
+                                var phase=runtime.getDeclaredField("phase");phase.setAccessible(true);
+                                if(!phase.get(null).toString().equals("FAILED"))throw new AssertionError(phase.get(null));
+                                var failure=runtime.getDeclaredField("failure");failure.setAccessible(true);
+                                Object retained=failure.get(null);
+                                var cause=retained.getClass().getDeclaredMethod("cause");cause.setAccessible(true);
+                                Throwable original=(Throwable)cause.invoke(retained);
+                                if(!original.getMessage().contains("%s"))throw new AssertionError(original);
+                                for(int attempt=0;attempt<2;attempt++){
+                                    try {
+                                        love.crysh.mixinta.runtime.TypedOverwriteRuntime.initialize();
+                                        throw new AssertionError("Initialization ignored retained failure");
+                                    } catch(IllegalStateException repeated){
+                                        if(repeated.getCause()!=original)throw new AssertionError("Failure cause changed",repeated);
+                                        if(!repeated.getMessage().contains("phase=READY outputsPublished=true"))throw new AssertionError(repeated);
+                                    }
+                                }
+                                try {
+                                    Class.forName("love.crysh.exp.Subject",true,Main.class.getClassLoader());
+                                    throw new AssertionError("Participant definition succeeded after failure");
+                                } catch(RuntimeException rejected){
+                                    Throwable actual=rejected;
+                                    while(actual!=original&&actual.getCause()!=null)actual=actual.getCause();
+                                    if(actual!=original)throw new AssertionError("Participant rejection lost retained cause",rejected);
+                                }
+                                if(failure.get(null)!=retained)throw new AssertionError("First failure was replaced");
+                                System.out.println("RETAINED_GENERATION_FAILURE_VERIFIED");
+                            }
+                        }
+                        """.formatted(defaultAccess || defaultAbstract ? "love/crysh/exp/Base" : "java/lang/Object", interfaceTarget, defaultConflict,
+                                scenario.equals("nest"), instance || argument,
+                                scenario.equals("uninitialized-receiver") ? "love/crysh/exp/Subject" : "java/lang/Object",
+                                !scenario.equals("uninitialized-receiver"), argument ? "INVOKESTATIC" : "INVOKEVIRTUAL",
+                                argument ? "(Ljava/lang/String;)I" : "()I", failureCode));
+        String source = mixin("SubjectMixin", 1000,
+                "@love.crysh.mixinta.anno.TypedOverwrite public " + (interfaceTarget ? "default " : instance ? "" : "static ")
+                        + "int value(" + parameter + "){return 2;}");
+        if (interfaceTarget) source = source.replace("public class SubjectMixin", "public interface SubjectMixin");
+        Result result = launch(app, Map.of("SubjectMixin", source), List.of());
+        result.success();
+        result.contains(interfaceTarget ? failureCode : scenario.equals("nest") ? "GENERATED_NEST_HOST_NOT_PREPARED"
+                        : instance || argument ? "INVALID_CALLER_BYTECODE" : "INVALID_INVOCATION_FORM",
+                "RETAINED_GENERATION_FAILURE_VERIFIED");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"direct", "handle", "condy"})
+    void normalizesLateGeneratedInheritedTemporaryReferences(String scenario) throws Exception {
+        String instructions = scenario.equals("direct") ? """
+                method.instructions.add(new org.objectweb.asm.tree.MethodInsnNode(org.objectweb.asm.Opcodes.INVOKESTATIC,"love/crysh/exp/Middle",staged,"()I",false));
+                """ : """
+                Object constant=new org.objectweb.asm.Handle(org.objectweb.asm.Opcodes.H_INVOKESTATIC,"love/crysh/exp/Middle",staged,"()I",false);
+                if(%s)constant=new org.objectweb.asm.ConstantDynamic("handle","Ljava/lang/invoke/MethodHandle;",
+                    new org.objectweb.asm.Handle(org.objectweb.asm.Opcodes.H_INVOKESTATIC,"love/crysh/exp/Bootstrap","constant",
+                        "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;Ljava/lang/invoke/MethodHandle;)Ljava/lang/Object;",false),constant);
+                method.instructions.add(new org.objectweb.asm.tree.LdcInsnNode(constant));
+                method.instructions.add(new org.objectweb.asm.tree.MethodInsnNode(org.objectweb.asm.Opcodes.INVOKEVIRTUAL,"java/lang/invoke/MethodHandle","invokeExact","()I",false));
+                """.formatted(scenario.equals("condy"));
+        Map<String, String> app = Map.of(SUBJECT, "package love.crysh.exp;public class Subject{public static int value(){return 1;}}",
+                "love.crysh.exp.Middle", "package love.crysh.exp;public class Middle extends Subject{}",
+                "love.crysh.exp.Bootstrap", """
+                        package love.crysh.exp;public class Bootstrap{
+                            public static Object constant(java.lang.invoke.MethodHandles.Lookup lookup,String name,Class<?> type,java.lang.invoke.MethodHandle handle){return handle;}
+                        }
+                        """,
+                "love.crysh.exp.Main", """
+                        package love.crysh.exp;public class Main{
+                            public static void main(String[] args)throws Exception{
+                                var runtime=love.crysh.mixinta.runtime.TypedOverwriteRuntime.class;
+                                var phase=runtime.getDeclaredField("phase");phase.setAccessible(true);
+                                if(!phase.get(null).toString().equals("READY"))throw new AssertionError(phase.get(null));
+                                System.out.println("BUSINESS_EXECUTED");
+                                String staged=java.util.Objects.requireNonNull(System.getProperty("fixture.stagedValue"));
+                                var transformer=(org.spongepowered.asm.mixin.transformer.IMixinTransformer)org.spongepowered.asm.mixin.MixinEnvironment.getCurrentEnvironment().getActiveTransformer();
+                                var extensions=(org.spongepowered.asm.mixin.transformer.ext.Extensions)transformer.getExtensions();
+                                var registry=extensions.getSyntheticClassRegistry();
+                                var register=registry.getClass().getDeclaredMethod("registerSyntheticClass",org.spongepowered.asm.service.ISyntheticClassInfo.class);register.setAccessible(true);
+                                register.invoke(registry,new org.spongepowered.asm.service.ISyntheticClassInfo(){
+                                    public org.spongepowered.asm.mixin.extensibility.IMixinInfo getMixin(){return null;}
+                                    public String getName(){return "love/crysh/exp/GeneratedLate";}
+                                    public String getClassName(){return "love.crysh.exp.GeneratedLate";}
+                                    public boolean isLoaded(){return false;}
+                                });
+                                extensions.add(new org.spongepowered.asm.mixin.transformer.ext.IClassGenerator(){
+                                    public String getName(){return "temporary-reference-generator";}
+                                    public boolean generate(String name,org.objectweb.asm.tree.ClassNode node){
+                                        if(!name.equals("love.crysh.exp.GeneratedLate"))return false;
+                                        node.version=org.objectweb.asm.Opcodes.V25;node.access=org.objectweb.asm.Opcodes.ACC_PUBLIC|org.objectweb.asm.Opcodes.ACC_SUPER;
+                                        node.name="love/crysh/exp/GeneratedLate";node.superName="java/lang/Object";
+                                        var method=new org.objectweb.asm.tree.MethodNode(org.objectweb.asm.Opcodes.ACC_PUBLIC|org.objectweb.asm.Opcodes.ACC_STATIC,"run","()I",null,null);
+                                        %s
+                                        method.instructions.add(new org.objectweb.asm.tree.InsnNode(org.objectweb.asm.Opcodes.IRETURN));method.maxStack=1;node.methods.add(method);return true;
+                                    }
+                                });
+                                var generated=Class.forName("love.crysh.exp.GeneratedLate",true,Main.class.getClassLoader());
+                                System.out.println("RESULT="+generated.getMethod("run").invoke(null));
+                                if(!phase.get(null).toString().equals("READY"))throw new AssertionError(phase.get(null));
+                                System.out.println("LATE_TEMPORARY_REFERENCE_NORMALIZED");
+                            }
+                        }
+                        """.formatted(instructions));
+        String plugin = """
+                package fixture;public class Plugin implements org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin{
+                    public void onLoad(String name){}
+                    public String getRefMapperConfig(){return null;}
+                    public boolean shouldApplyMixin(String target,String mixin){return true;}
+                    public void acceptTargets(java.util.Set<String> own,java.util.Set<String> other){}
+                    public java.util.List<String> getMixins(){return null;}
+                    public void preApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){}
+                    public void postApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){
+                        if(!node.name.equals("love/crysh/exp/Subject"))return;
+                        for(var method:node.methods)if(method.name.startsWith("mixinta$overwrite$"))System.setProperty("fixture.stagedValue",method.name);
+                    }
+                }
+                """;
+        Result result = launch(app, Map.of("SubjectMixin", mixin("SubjectMixin", 1000,
+                "@love.crysh.mixinta.anno.TypedOverwrite public static int value(){return 2;}")), List.of(), Map.of("fixture.Plugin", plugin));
+        result.success();
+        result.contains("RESULT=2", "LATE_TEMPORARY_REFERENCE_NORMALIZED");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"multi-target", "instance", "interface"})
+    void preservesUnchangedDescriptorDispatchShapes(String scenario) throws Exception {
+        Map<String, String> app = new LinkedHashMap<>();
+        String source;
+        String call;
+        int expected;
+        if (scenario.equals("multi-target")) {
+            app.put(SUBJECT, "package love.crysh.exp; public class Subject{public static int div(int a,int b){return a/b;}}");
+            app.put("love.crysh.exp.Other", "package love.crysh.exp; public class Other{public static int div(int a,int b){return a/b;}}");
+            source = mixin("SubjectMixin", 1000, TYPED + " public static int div(int a,int b){return a-b;}")
+                    .replace("targets=\"" + SUBJECT + "\"", "targets={\"" + SUBJECT + "\",\"love.crysh.exp.Other\"}");
+            call = "Subject.div(10,4)+Other.div(10,4)";
+            expected = 12;
+        } else if (scenario.equals("interface")) {
+            app.put(SUBJECT, "package love.crysh.exp; public interface Subject{default int div(int a,int b){return a/b;}}");
+            source = mixin("SubjectMixin", 1000, TYPED + " public default int div(int a,int b){return a-b;}")
+                    .replace("public class SubjectMixin", "public interface SubjectMixin");
+            call = "new Subject(){}.div(10,4)";
+            expected = 6;
+        } else {
+            app.put("love.crysh.exp.Parent", "package love.crysh.exp; public class Parent{public int div(int a,int b){return 100;}}");
+            app.put(SUBJECT, "package love.crysh.exp; public class Subject extends Parent{public int div(int a,int b){return a/b;}}");
+            app.put("love.crysh.exp.Child", "package love.crysh.exp; public class Child extends Subject{public int div(int a,int b){return 44;}}");
+            source = mixin("SubjectMixin", 1000, TYPED + " public int div(int a,int b){return a-b;}");
+            call = "new Subject().div(10,4)+((Subject)new Child()).div(10,4)";
+            expected = 50;
+        }
+        app.put("love.crysh.exp.Main", "package love.crysh.exp; public class Main{public static void main(String[] args){"
+                + "System.out.println(\"BUSINESS_EXECUTED\");System.out.println(\"RESULT=\"+(" + call + "));}}");
+        Result result = launch(app, Map.of("SubjectMixin", source), List.of());
+        result.success();
+        result.contains("RESULT=" + expected);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void validatesUnchangedDescriptorConstraints(boolean ignore) throws Exception {
+        Result result = launch(application("public static int div(int a,int b){return a/b;}",
+                "System.out.println(\"RESULT=\"+Caller.run());"), Map.of("SubjectMixin", mixin("SubjectMixin", 1000,
+                "@love.crysh.mixinta.anno.TypedOverwrite(constraints=\"MISSING_TOKEN(1)\") public static int div(int a,int b){return a-b;}")),
+                ignore ? List.of("-Dmixin.ignoreConstraints=true") : List.of());
+        if (ignore) {
+            result.success();
+            result.contains("RESULT=6");
+        } else result.failure("CONSTRAINT_VIOLATION");
+    }
+
+    @Test
+    void resolvesUnchangedDescriptorsThroughTheEnvironmentRemapper() throws Exception {
+        String plugin = """
+                package fixture;
+                public class Plugin implements org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin {
+                    public void onLoad(String name){
+                        org.spongepowered.asm.mixin.MixinEnvironment.getCurrentEnvironment().getRemappers().add(new org.spongepowered.asm.mixin.extensibility.IRemapper(){
+                            public String mapMethodName(String owner,String name,String desc){return name.equals("sourceDiv") ? "div" : name;}
+                            public String mapFieldName(String owner,String name,String desc){return name;}
+                            public String map(String name){return name;}
+                            public String unmap(String name){return name;}
+                            public String mapDesc(String desc){return desc;}
+                            public String unmapDesc(String desc){return desc;}
+                        });
+                    }
+                    public String getRefMapperConfig(){return null;}
+                    public boolean shouldApplyMixin(String target,String mixin){return true;}
+                    public void acceptTargets(java.util.Set<String> own,java.util.Set<String> other){}
+                    public java.util.List<String> getMixins(){return null;}
+                    public void preApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){}
+                    public void postApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){}
+                }
+                """;
+        Result result = launch(application("public static int div(int a,int b){return a/b;}",
+                "System.out.println(\"RESULT=\"+Caller.run());"), Map.of("SubjectMixin", mixin("SubjectMixin", 1000,
+                "@love.crysh.mixinta.anno.TypedOverwrite(method=\"sourceDiv(II)I\") public static int sourceDiv(int a,int b){return a-b;}")),
+                List.of(), Map.of("fixture.Plugin", plugin));
+        result.success();
+        result.contains("RESULT=6");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void resolvesConfiguredRefmapAndHonorsRemapFalse(boolean remap) throws Exception {
+        String plugin = """
+                package fixture;
+                public class Plugin implements org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin {
+                    public void onLoad(String name){}
+                    public String getRefMapperConfig(){return "fixture.refmap.json";}
+                    public boolean shouldApplyMixin(String target,String mixin){return true;}
+                    public void acceptTargets(java.util.Set<String> own,java.util.Set<String> other){}
+                    public java.util.List<String> getMixins(){return null;}
+                    public void preApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){}
+                    public void postApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){}
+                }
+                """;
+        byte[] refmap = """
+                {"mappings":{"fixture/mixin/SubjectMixin":{"sourceDiv(II)I":"div(II)I"}},"data":{}}
+                """.getBytes(StandardCharsets.UTF_8);
+        Result result = launch(application("public static int div(int a,int b){return a/b;}",
+                "System.out.println(\"RESULT=\"+Caller.run());"), Map.of("SubjectMixin", mixin("SubjectMixin", 1000,
+                "@love.crysh.mixinta.anno.TypedOverwrite(method=\"sourceDiv(II)I\",remap=" + remap + ") public static int sourceDiv(int a,int b){return a-b;}")),
+                List.of(), Map.of("fixture.Plugin", plugin), Map.of("fixture.refmap.json", refmap));
+        if (remap) {
+            result.success();
+            result.contains("RESULT=6");
+        } else result.failure("TARGET_NOT_FOUND");
+    }
+
+    @Test
+    void usesDefinedHierarchyShapesForLocalOverwriteFrames() throws Exception {
+        Map<String, String> app = Map.of(SUBJECT,
+                "package love.crysh.exp; public class Subject{public static Object choose(boolean flag){return null;}}",
+                "love.crysh.exp.Main", """
+                        package love.crysh.exp; public class Main{public static void main(String[] args){
+                            System.out.println("BUSINESS_EXECUTED");
+                            System.out.println("RESULT="+Subject.choose(true).getClass().getSimpleName());
+                        }}
+                        """);
+        Map<String, String> helpers = Map.of(
+                "fixture.Base", "package fixture; public class Base{}",
+                "fixture.First", "package fixture; public class First extends Base{}",
+                "fixture.Second", "package fixture; public class Second extends Base{}",
+                "fixture.Plugin", """
+                        package fixture;
+                        public class Plugin implements org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin {
+                            public void onLoad(String name){try {
+                                Class.forName("fixture.First", false, getClass().getClassLoader());
+                                Class.forName("fixture.Second", false, getClass().getClassLoader());
+                            } catch(Exception failure){throw new AssertionError(failure);}}
+                            public String getRefMapperConfig(){return null;}
+                            public boolean shouldApplyMixin(String target,String mixin){return true;}
+                            public void acceptTargets(java.util.Set<String> own,java.util.Set<String> other){}
+                            public java.util.List<String> getMixins(){return null;}
+                            public void preApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){}
+                            public void postApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){}
+                        }
+                        """);
+        Result result = launch(app, Map.of("SubjectMixin", mixin("SubjectMixin", 1000,
+                "@love.crysh.mixinta.anno.TypedOverwrite public static Object choose(boolean flag){return flag ? new fixture.First() : new fixture.Second();}")),
+                List.of(), helpers);
+        result.success();
+        result.contains("RESULT=First");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"local-host", "overwritten-host", "defined-host"})
+    void closesGeneratedNestHostsAndRejectsAlreadyDefinedStructuralChanges(String scenario) throws Exception {
+        Map<String, String> app = Map.of(SUBJECT, """
+                package love.crysh.exp;
+                public class Subject {
+                    public static int marker(){return 1;}
+                    public static class Inner {private static int helper(int value){return value;}}
+                }
+                """, "love.crysh.exp.Main", """
+                package love.crysh.exp; public class Main{public static void main(String[] args) throws Exception {
+                    System.out.println("BUSINESS_EXECUTED");
+                    System.out.println("RESULT="+Subject.Inner.class.getMethod("generated").invoke(new Subject.Inner()));
+                    System.out.println("MARKER="+Subject.marker());
+                    if(Subject.class.getNestMembers().length < 3)throw new AssertionError("Missing generated nest member");
+                }}
+                """);
+        Map<String, String> declarations = new LinkedHashMap<>();
+        if (scenario.equals("overwritten-host")) declarations.put("SubjectMixin", mixin("SubjectMixin", 1000,
+                "@love.crysh.mixinta.anno.TypedOverwrite public static int marker(){return 9;}"));
+        declarations.put("InnerMixin", mixin("InnerMixin", 1000, """
+                @love.crysh.mixinta.anno.TypedOverwrite(method="helper(I)I")
+                private static int replacement(int value){return value+10;}
+                public int generated(){return new java.util.function.IntSupplier(){public int getAsInt(){return replacement(8);}}.getAsInt();}
+                """).replace("targets=\"" + SUBJECT + "\"", "targets=\"" + SUBJECT + "$Inner\""));
+        Map<String, String> helpers = scenario.equals("defined-host") ? Map.of("fixture.Plugin", """
+                package fixture;
+                public class Plugin implements org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin {
+                    public void onLoad(String name){try {Class.forName("love.crysh.exp.Subject",false,getClass().getClassLoader());}
+                        catch(Exception failure){throw new AssertionError(failure);}}
+                    public String getRefMapperConfig(){return null;}
+                    public boolean shouldApplyMixin(String target,String mixin){return true;}
+                    public void acceptTargets(java.util.Set<String> own,java.util.Set<String> other){}
+                    public java.util.List<String> getMixins(){return null;}
+                    public void preApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){}
+                    public void postApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,org.spongepowered.asm.mixin.extensibility.IMixinInfo info){}
+                }
+                """) : Map.of();
+        Result result = launch(app, declarations, List.of(), helpers);
+        if (scenario.equals("defined-host")) result.failure("EARLY_GENERATED_NEST_HOST");
+        else {
+            result.success();
+            result.contains("RESULT=18", "MARKER=" + (scenario.equals("overwritten-host") ? 9 : 1));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"alias", "primitive", "representation", "mixed"})
+    void unifiesOverwritesAndAnalyzesRegisteredGeneratedClasses(String scenario) throws Exception {
+        boolean representation = scenario.equals("representation") || scenario.equals("mixed");
+        String target = scenario.equals("alias")
+                ? "private static int helper(int value){return value;}"
+                : representation ? "public static int lookup(long value){return 77;}"
+                : "public static int div(int a,int b){return a/b;}";
+        if (scenario.equals("mixed")) target += " public int entry(){return 77;}";
+        Map<String, String> app = new LinkedHashMap<>();
+        app.put(SUBJECT, "package love.crysh.exp; public final class Subject {" + target + "}");
+        if (representation) app.put("love.crysh.exp.BlockPos",
+                "package love.crysh.exp; public record BlockPos(long value){public long asLong(){return value;}}");
+        app.put("love.crysh.exp.Main", """
+                package love.crysh.exp;
+                public class Main { public static void main(String[] args) throws Exception {
+                    System.out.println("BUSINESS_EXECUTED");
+                    System.out.println("RESULT=" + Subject.class.getMethod("%s").invoke(new Subject()));
+                    for (var method : Subject.class.getDeclaredMethods()) {
+                        if (method.getName().startsWith("mixinta$overwrite$")) throw new AssertionError(method);
+                    }
+                    var result = love.crysh.mixinta.runtime.TypedOverwriteRuntime.class.getDeclaredField("result");
+                    result.setAccessible(true);
+                    Object snapshot = result.get(null);
+                    var sources = snapshot.getClass().getDeclaredField("generatedSources");
+                    sources.setAccessible(true);
+                    var entries = (java.util.Map<?, ?>)sources.get(snapshot);
+                    if (entries.isEmpty()) throw new AssertionError("Missing generated inputs");
+                    for (Object source : entries.values()) {
+                        var identity = source.getClass().getDeclaredMethod("identity");
+                        identity.setAccessible(true);
+                        Object info = identity.invoke(source);
+                        if (info.getClass().getName().endsWith("InnerClassGenerator$InnerClassInfo")) {
+                            var count = info.getClass().getDeclaredField("loadCounter");
+                            count.setAccessible(true);
+                            if (count.getInt(info) != 1) throw new AssertionError("Repeated generation " + count.getInt(info));
+                        }
+                    }
+                    System.out.println("GENERATED_INPUT_AND_SINGLE_GENERATION_VERIFIED");
+                } }
+                """.formatted(scenario.equals("mixed") ? "entry" : "generated"));
+        String declaration = scenario.equals("alias") ? """
+                @love.crysh.mixinta.anno.TypedOverwrite(method="helper(I)I")
+                private static int replacement(int value){return value+10;}
+                """ : representation ? REFERENCE_MIXIN : TYPED + " public static int div(double a,double b){return (int)((a-b)*10);}";
+        String body = scenario.equals("alias") ? "return replacement(8);" : representation
+                ? "java.util.Queue<Long> values=new java.util.ArrayDeque<>(); values.add(new love.crysh.exp.BlockPos(12).asLong()); return love.crysh.exp.Subject.lookup(values.poll());"
+                : "return love.crysh.exp.Subject.div(10,4);";
+        String generated = (scenario.equals("mixed") ? "@love.crysh.mixinta.anno.TypedOverwrite public int entry()"
+                : "public int generated()")
+                + "{return new java.util.function.IntSupplier(){public int getAsInt(){" + body + "}}.getAsInt();}";
+        Result result = launch(app, Map.of("SubjectMixin", mixin("SubjectMixin", 1000, declaration + generated)), List.of());
+        result.success();
+        result.contains("RESULT=" + (scenario.equals("alias") ? 18 : representation ? 12 : 60),
+                "GENERATED_INPUT_AND_SINGLE_GENERATION_VERIFIED");
+    }
+
+    @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void discoversRuleMethodsFromASeparateOrdinaryMixin(boolean partialTargets) throws Exception {
         Map<String, String> app = new LinkedHashMap<>();
@@ -591,25 +1985,31 @@ class TypedOverwriteIT {
 
     @ParameterizedTest
     @ValueSource(strings = {"typed", "native"})
-    void sameDescriptorUsesNativeOverwritePriority(String kind) throws Exception {
+    void sameDescriptorUsesExplicitTaConflictOrNativePriority(String kind) throws Exception {
         String annotation = kind.equals("typed") ? TYPED : "@org.spongepowered.asm.mixin.Overwrite";
         Result result = launch(application("public static int div(int a,int b){return a/b;}",
                 "System.out.println(\"RESULT=\" + Caller.run());"), Map.of(
                 "high.SubjectMixin", mixin("high.SubjectMixin", 2000, annotation + " public static int div(int a,int b){return 77;}"),
                 "low.SubjectMixin", mixin("low.SubjectMixin", 1000, annotation + " public static int div(int a,int b){return 88;}")), List.of());
-        result.success();
-        result.contains("RESULT=77");
+        if (kind.equals("typed")) result.failure("DUPLICATE_TARGET");
+        else {
+            result.success();
+            result.contains("RESULT=77");
+        }
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"typed", "native"})
-    void sameDescriptorUsesNativeFinalProtection(String kind) throws Exception {
+    void sameDescriptorUsesExplicitTaFinalFailureOrNativeProtection(String kind) throws Exception {
         String annotation = kind.equals("typed") ? TYPED : "@org.spongepowered.asm.mixin.Overwrite";
         Result result = launch(application("@org.spongepowered.asm.mixin.Final public static int div(int a,int b){return a/b;}",
                 "System.out.println(\"RESULT=\" + Caller.run());"), Map.of("SubjectMixin", mixin("SubjectMixin", 1000,
                 annotation + " public static int div(int a,int b){return 77;}")), List.of());
-        result.success();
-        result.contains("RESULT=2", "Overwrite prohibited for @Final");
+        if (kind.equals("typed")) result.failure("FINAL_TARGET");
+        else {
+            result.success();
+            result.contains("RESULT=2", "Overwrite prohibited for @Final");
+        }
     }
 
     @Test
@@ -648,16 +2048,17 @@ class TypedOverwriteIT {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"overwrite", "inject"})
+    @ValueSource(strings = {"overwrite", "inject", "unchanged-overwrite", "unchanged-inject"})
     void detectsChangesToOriginalMethod(String operation) throws Exception {
-        String conflict = operation.equals("overwrite")
+        String conflict = operation.endsWith("overwrite")
                 ? "@org.spongepowered.asm.mixin.Overwrite public static int div(int a,int b){return 9;}"
                 : """
                     @org.spongepowered.asm.mixin.injection.Inject(method="div(II)I",at=@org.spongepowered.asm.mixin.injection.At("HEAD"))
                     private static void before(int a,int b,org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable<Integer> callback){}
                     """;
         Result result = launch(application("public static int div(int a,int b){return a/b;}", ""), Map.of(
-                "SubjectMixin", mixin("SubjectMixin", 1000, TYPED + " public static int div(double a,double b){return 1;}"),
+                "SubjectMixin", mixin("SubjectMixin", 1000, TYPED + " public static int div("
+                        + (operation.startsWith("unchanged-") ? "int a,int b" : "double a,double b") + "){return 1;}"),
                 "conflict.SubjectMixin", mixin("conflict.SubjectMixin", 900, conflict)), List.of());
         result.failure("TARGET_CHANGED_AFTER_PREPARATION");
     }
@@ -712,7 +2113,9 @@ class TypedOverwriteIT {
                             org.spongepowered.asm.mixin.extensibility.IMixinInfo info){}
                     public void postApply(String name,org.objectweb.asm.tree.ClassNode node,String mixin,
                             org.spongepowered.asm.mixin.extensibility.IMixinInfo info){
-                        var method=node.methods.stream().filter(value->value.name.equals("div") && value.desc.equals("(DD)I")).findFirst().orElseThrow();
+                        var method=node.methods.stream().filter(value->value.desc.equals("(DD)I") && value.visibleAnnotations != null
+                            && value.visibleAnnotations.stream().anyMatch(annotation->annotation.desc.equals(
+                                "Llove/crysh/mixinta/anno/TypedOverwrite;"))).findFirst().orElseThrow();
                         applications++;
                         for(int index=0;index<applications;index++) method.instructions.insert(new org.objectweb.asm.tree.InsnNode(0));
                     }
@@ -904,6 +2307,11 @@ class TypedOverwriteIT {
 
     private Result launch(Map<String, String> app, Map<String, String> mixins, List<String> vmOptions,
             Map<String, String> helpers) throws Exception {
+        return launch(app, mixins, vmOptions, helpers, Map.of());
+    }
+
+    private Result launch(Map<String, String> app, Map<String, String> mixins, List<String> vmOptions,
+            Map<String, String> helpers, Map<String, byte[]> resources) throws Exception {
         Path appClasses = compile("app", app, List.of());
         Map<String, String> mixinSources = new LinkedHashMap<>();
         mixins.forEach((name, source) -> mixinSources.put(MIXIN_PACKAGE + "." + name, source));
@@ -914,6 +2322,7 @@ class TypedOverwriteIT {
         Path run = Files.createDirectories(temporary.resolve("run"));
         Path mods = Files.createDirectories(run.resolve("mods"));
         Map<String, byte[]> modEntries = classEntries(modClasses);
+        modEntries.putAll(resources);
         String nested = "META-INF/jars/mixin-type-analysis-0.1.0-Snapshot.jar";
         String defaultEntrypoint = "love.crysh.exp.fabric.testmod.TestMod";
         String entrypoint = helpers.containsKey("fixture.Bootstrap") ? "fixture.Bootstrap" : defaultEntrypoint;

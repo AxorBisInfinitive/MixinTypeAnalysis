@@ -145,8 +145,9 @@ public final class InitializationProbeRuntime {
 
     public static void verify() throws Exception {
         if (System.getProperty("probe.discovery", "").endsWith("unchanged")) {
-            if (!state().equals("READY") || runtimeField("result") != null || ANALYSES.get() != 0) {
-                throw new AssertionError("Unchanged descriptor triggered global analysis");
+            if (!state().equals("READY") || runtimeField("result") == null || ANALYSES.get() != 1
+                    || !((Set<?>) field(runtimeField("result"), "retiredMethods")).isEmpty()) {
+                throw new AssertionError("Unchanged descriptor did not publish a local overwrite snapshot");
             }
             System.out.println("LOCAL_OVERWRITE_VERIFIED");
             return;

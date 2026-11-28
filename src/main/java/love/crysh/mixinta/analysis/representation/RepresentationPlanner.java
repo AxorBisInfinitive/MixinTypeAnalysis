@@ -141,7 +141,7 @@ final class RepresentationPlanner {
                     }
                 } else {
                     Type[] parameters = Type.getArgumentTypes(call.desc);
-                    Migration target = target(call, targets, hierarchy);
+                    Migration target = target(site.method(), call, targets, input.inputSymbols, hierarchy);
                     for (int parameter = 0; parameter < parameters.length; parameter++) {
                         int parameterIndex = parameter;
                         boolean ownTarget = target != null && migrations.stream().anyMatch(declaration ->
@@ -158,8 +158,7 @@ final class RepresentationPlanner {
                         }
                         var encoder = matchingTarget ? null : helper(TypeRule.Kind.ENCODE, site, parameter);
                         MethodKey original = symbol(call);
-                        MethodKey replacement = target != null
-                                ? new MethodKey(call.owner, call.name, target.implementation().descriptor()) : original;
+                        MethodKey replacement = target != null ? target.implementation() : original;
                         var source = sourceRequirement(List.of(ConstraintGraph.use(site.point(), parameter)));
                         arguments.add(new RepresentationPlan.Argument(location(site), original, replacement, parameter,
                                 representation, encoder == null ? null : accessibleHelper(encoder.helper(), site, source), migration.id(), source));

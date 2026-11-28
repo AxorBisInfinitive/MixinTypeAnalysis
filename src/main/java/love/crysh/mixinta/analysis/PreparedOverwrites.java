@@ -3,11 +3,15 @@ package love.crysh.mixinta.analysis;
 import love.crysh.mixinta.analysis.container.ContainerContract;
 import love.crysh.mixinta.analysis.declaration.ContainerRuleReader;
 import love.crysh.mixinta.analysis.declaration.Migration;
+import love.crysh.mixinta.bytecode.InputSymbols;
+import love.crysh.mixinta.bytecode.MethodLinkage;
+import love.crysh.mixinta.analysis.declaration.OverwriteBinding;
 import love.crysh.mixinta.analysis.declaration.MixinAnnotations;
 import love.crysh.mixinta.analysis.declaration.RepresentationMigration;
 import love.crysh.mixinta.analysis.declaration.RepresentationRuleReader;
 import love.crysh.mixinta.analysis.plan.CallSite;
 import love.crysh.mixinta.analysis.plan.RepresentationPlan;
+import love.crysh.mixinta.analysis.plan.MethodOverwritePlan;
 import love.crysh.mixinta.analysis.representation.RepresentationBatch;
 import love.crysh.mixinta.bytecode.ClassByteSource;
 import love.crysh.mixinta.bytecode.ClassFiles;
@@ -33,20 +37,37 @@ import java.util.Set;
 
 /**
  * mixins 的返回值用于后续 Mixin 处理。
- * analyze 接收同一批类在 Mixin 处理后的完整快照，其中应同时存在原方法和 typed 实现。
+ * analyze 接收 Mixin 后物理快照，核对后在副本上构建最终存活方法视图。
  */
 public final class PreparedOverwrites {
     private final Map<String, byte[]> originals;
     private final Map<String, byte[]> mixins;
     private final List<Migration> migrations;
+    private final List<OverwriteBinding> bindings;
     private final ClassByteSource resources;
+    private final Set<MethodKey> finalizedMethods;
+    private final Set<MethodKey> introducedDefaultMethods;
 
     PreparedOverwrites(Map<String, byte[]> originals, Map<String, byte[]> mixins,
-            List<Migration> migrations, ClassByteSource resources) {
+            List<OverwriteBinding> bindings, List<Migration> migrations, ClassByteSource resources) {
         this.originals = ClassFiles.snapshot(originals);
         this.mixins = ClassFiles.snapshot(mixins);
         this.migrations = List.copyOf(migrations);
+        this.bindings = List.copyOf(bindings);
         this.resources = resources;
+        Map<String, ClassNode> targetNodes = new HashMap<>();
+        this.finalizedMethods = bindings.stream().filter(binding -> {
+            ClassNode owner = targetNodes.computeIfAbsent(binding.original().owner(), name -> ClassFiles.read(originals.get(name)));
+            MethodNode original = ClassFiles.findMethod(owner, binding.original().name(), binding.original().descriptor());
+            return (owner.access & Opcodes.ACC_FINAL) == 0 && requiresFinalOverrideCheck(binding, original);
+        }).map(OverwriteBinding::replacement).collect(java.util.stream.Collectors.toUnmodifiableSet());
+        this.introducedDefaultMethods = bindings.stream().filter(binding -> {
+            ClassNode owner = targetNodes.computeIfAbsent(binding.original().owner(), name -> ClassFiles.read(originals.get(name)));
+            MethodNode original = ClassFiles.findMethod(owner, binding.original().name(), binding.original().descriptor());
+            return (owner.access & Opcodes.ACC_INTERFACE) != 0
+                    && (binding.access() & (Opcodes.ACC_STATIC | Opcodes.ACC_PRIVATE | Opcodes.ACC_ABSTRACT)) == 0
+                    && (original.access & (Opcodes.ACC_PRIVATE | Opcodes.ACC_ABSTRACT)) != 0;
+        }).map(OverwriteBinding::replacement).collect(java.util.stream.Collectors.toUnmodifiableSet());
     }
 
     public Map<String, byte[]> mixins() {
@@ -56,6 +77,16 @@ public final class PreparedOverwrites {
     public boolean hasMigrations() {
         return !migrations.isEmpty();
     }
+
+    public boolean hasOverwrites() { return !bindings.isEmpty(); }
+
+    public List<OverwriteBinding> bindings() { return bindings; }
+
+    /** 返回新增或扩大的实例 final 约束，运行时须检查完整候选输入及迟到定义。 */
+    public Set<MethodKey> finalizedMethods() { return finalizedMethods; }
+
+    /** 返回新增的接口 default，运行时须核对实现类及迟到定义的派发冲突。 */
+    public Set<MethodKey> introducedDefaultMethods() { return introducedDefaultMethods; }
 
     public boolean hasRepresentationMigrations() {
         return migrations.stream().anyMatch(migration -> !migration.representations().isEmpty());
@@ -76,10 +107,54 @@ public final class PreparedOverwrites {
                 diagnostics.add(new Diagnostic("MISSING_INPUT_CLASS", null, -1, -1, name));
             }
         }
-        Map<String, ClassNode> hierarchyNodes = new HashMap<>(nodes);
-        hierarchyNodes.putAll(originalNodes);
-        ClassHierarchy hierarchy = new ClassHierarchy(hierarchyNodes, resources);
-        ClassHierarchy outputHierarchy = new ClassHierarchy(nodes, resources);
+        for (OverwriteBinding binding : bindings) validateMergedMethods(binding, nodes, originalNodes, diagnostics);
+        TypedOverwriteException.throwIfErrors(diagnostics);
+        ClassHierarchy inputHierarchy = new ClassHierarchy(nodes, resources);
+        for (OverwriteBinding binding : bindings) {
+            if (!binding.migrates()) continue;
+            ClassNode owner = nodes.get(binding.original().owner());
+            MethodNode original = ClassFiles.findMethod(owner, binding.original().name(), binding.original().descriptor());
+            TypedOverwriteAnalyzer.validateMigrationDispatch(owner, original, binding.original(), inputHierarchy, diagnostics);
+        }
+        TypedOverwriteException.throwIfErrors(diagnostics);
+        Map<MethodKey, MethodKey> identities = new HashMap<>();
+        bindings.forEach(binding -> {
+            identities.put(binding.original(), binding.replacement());
+            identities.put(binding.staged(), binding.replacement());
+        });
+        InputSymbols inputSymbols = InputSymbols.freeze(nodes,
+                bindings.stream().map(OverwriteBinding::original).collect(java.util.stream.Collectors.toSet()), identities, inputHierarchy);
+        inputSymbols.validateForms(identities.keySet(), inputHierarchy, diagnostics);
+        TypedOverwriteException.throwIfErrors(diagnostics);
+        MethodOverwritePlan methodOverwrites = new MethodOverwritePlan(bindings);
+        Set<String> overwrites = methodOverwrites.apply(nodes, resources);
+        ClassHierarchy hierarchy = new ClassHierarchy(nodes, resources);
+        java.util.function.BiConsumer<MethodKey, MethodKey> finalConflict = (child, ancestor) -> {
+            Diagnostic conflict = problem("FINAL_OVERRIDE_CONFLICT", child, -1, "Overrides final method " + ancestor);
+            if (!diagnostics.contains(conflict)) diagnostics.add(conflict);
+        };
+        for (OverwriteBinding binding : bindings) {
+            try {
+                MethodLinkage.inspectFinalAncestors(binding.replacement(), hierarchy, finalConflict);
+            } catch (IllegalArgumentException failure) {
+                diagnostics.add(problem("MISSING_HIERARCHY", binding.replacement(), -1, failure.getMessage()));
+            }
+        }
+        for (ClassNode node : nodes.values()) {
+            try {
+                MethodLinkage.inspectFinalOverrides(node, finalizedMethods, hierarchy, finalConflict);
+                MethodLinkage.inspectDefaultConflicts(node, introducedDefaultMethods, hierarchy, (receiver, defaults) ->
+                        diagnostics.add(problem("DEFAULT_METHOD_CONFLICT", receiver, -1, "Conflicting default methods " + defaults)),
+                        (receiver, selected) -> diagnostics.add(problem("DEFAULT_METHOD_ACCESS_CONFLICT", receiver, -1,
+                                "Selected class method " + selected + " must be public for interface default dispatch")),
+                        (receiver, selected) -> diagnostics.add(problem("DEFAULT_METHOD_ABSTRACT_CONFLICT", receiver, -1,
+                                "Selected abstract methods " + selected + " require a concrete implementation for interface default dispatch")));
+            } catch (IllegalArgumentException failure) {
+                diagnostics.add(problem("MISSING_HIERARCHY", null, -1, failure.getMessage()));
+            }
+        }
+        TypedOverwriteException.throwIfErrors(diagnostics);
+        ClassHierarchy outputHierarchy = hierarchy;
         Map<MethodKey, Migration> referenceTargets = new HashMap<>();
         migrations.stream().filter(migration -> !migration.representations().isEmpty())
                 .forEach(migration -> referenceTargets.put(migration.original(), migration));
@@ -110,8 +185,8 @@ public final class PreparedOverwrites {
             if (method == null) continue;
             for (AbstractInsnNode instruction : method.instructions) {
                 if (!(instruction instanceof MethodInsnNode call)) continue;
-                Migration migration = PrimitiveCallAnalyzer.findMigration(call.owner, call.name, call.desc, referenceTargets,
-                        outputHierarchy, definition.method(), -1, diagnostics);
+                Migration migration = PrimitiveCallAnalyzer.findMigration(call.owner, call.name, call.desc, call.getOpcode(), call.itf, referenceTargets,
+                        inputSymbols, outputHierarchy, definition.method(), -1, diagnostics);
                 if (migration != null) {
                     diagnostics.add(new Diagnostic("CONTAINER_RULE_CONFLICT", definition.method(), -1, -1,
                             definition.id() + " contains a call requiring reference migration " + migration.original()));
@@ -123,7 +198,6 @@ public final class PreparedOverwrites {
         List<RepresentationMigration> representations = new ArrayList<>();
         for (Migration migration : migrations) {
             byTarget.put(migration.original(), migration);
-            validateMergedMethods(migration, nodes, originalNodes, diagnostics);
             if (!migration.representations().isEmpty()) {
                 List<RepresentationMigration> resolved = migration.representations().stream()
                         .map(value -> RepresentationRuleReader.resolve(value, nodes, diagnostics)).toList();
@@ -133,53 +207,82 @@ public final class PreparedOverwrites {
         TypedOverwriteException.throwIfErrors(diagnostics);
         List<RepresentationPlan> representationPlans = new ArrayList<>();
         if (!representations.isEmpty()) {
-            var batch = RepresentationBatch.analyze(representations, nodes, byTarget, hierarchy, metrics);
+            var batch = RepresentationBatch.analyze(representations, nodes, byTarget, inputSymbols, hierarchy, metrics);
             diagnostics.addAll(batch.diagnostics());
             batch.plan().ifPresent(representationPlans::add);
         }
-        Set<MethodKey> replacedMethods = byTarget.keySet();
         List<CallSite> calls = new ArrayList<>();
         for (ClassNode node : nodes.values()) {
             for (MethodNode method : node.methods) {
                 MethodKey caller = new MethodKey(node.name, method.name, method.desc);
-                if (replacedMethods.contains(caller)) {
-                    continue;
-                }
-                PrimitiveCallAnalyzer.analyzeMethod(caller, method, byTarget, hierarchy, calls, diagnostics);
+                PrimitiveCallAnalyzer.analyzeMethod(caller, method, byTarget, inputSymbols, hierarchy, calls, diagnostics);
             }
         }
         TypedOverwriteException.throwIfErrors(diagnostics);
-        return new TransformationPlan(snapshot, migrations, calls, representationPlans, resources);
+        return new TransformationPlan(snapshot, migrations, calls, representationPlans, methodOverwrites, overwrites, resources);
     }
 
-    private void validateMergedMethods(Migration migration, Map<String, ClassNode> nodes,
+    private void validateMergedMethods(OverwriteBinding binding, Map<String, ClassNode> nodes,
             Map<String, ClassNode> originalNodes, List<Diagnostic> diagnostics) {
-        MethodKey key = migration.original();
+        MethodKey key = binding.original();
         ClassNode owner = nodes.get(key.owner());
         if (owner == null) {
             return;
         }
         MethodNode original = ClassFiles.findMethod(owner, key.name(), key.descriptor());
-        MethodKey implementationKey = migration.implementation();
+        MethodKey implementationKey = binding.staged();
         MethodNode implementation = ClassFiles.findMethod(owner, implementationKey.name(), implementationKey.descriptor());
         if (original == null) {
             diagnostics.add(problem("ORIGINAL_METHOD_MISSING", key, -1, "Original method is absent after Mixin processing"));
         } else {
-            MethodNode baseline = ClassFiles.findMethod(originalNodes.get(key.owner()), key.name(), key.descriptor());
+            ClassNode baselineOwner = originalNodes.get(key.owner());
+            MethodNode baseline = ClassFiles.findMethod(baselineOwner, key.name(), key.descriptor());
+            boolean requiresFinalClass = binding.migrates()
+                    && (baseline.access & (Opcodes.ACC_STATIC | Opcodes.ACC_PRIVATE | Opcodes.ACC_FINAL)) == 0
+                    || requiresFinalOverrideCheck(binding, baseline);
+            if (requiresFinalClass && (baselineOwner.access & Opcodes.ACC_FINAL) != 0 && (owner.access & Opcodes.ACC_FINAL) == 0) {
+                diagnostics.add(problem("TARGET_CHANGED_AFTER_PREPARATION", key, -1,
+                        "Target class " + owner.name + " lost the final guarantee required by prepared dispatch constraints"));
+            }
             if (ClassFiles.annotation(original.visibleAnnotations, MixinAnnotations.FINAL) != null) {
                 diagnostics.add(problem("FINAL_TARGET", key, -1, "Parameter migration conflicts with @Final"));
             }
             if (ClassFiles.annotation(original.visibleAnnotations, MixinAnnotations.MERGED) != null
+                    || baseline.access != original.access
                     || !Arrays.equals(body(baseline), body(original))) {
                 diagnostics.add(problem("TARGET_CHANGED_AFTER_PREPARATION", key, -1,
-                        "The original method was modified before parameter migration"));
+                        "The original method was modified before TypedOverwrite installation"));
             }
         }
         if (implementation == null
                 || ClassFiles.annotation(implementation.visibleAnnotations, MixinAnnotations.TYPED_OVERWRITE) == null) {
             diagnostics.add(problem("IMPLEMENTATION_MISSING", implementationKey, -1,
                     "The prepared typed implementation must be merged before analysis"));
+            return;
         }
+        int access = binding.installationAccess(implementation.access);
+        int structure = Opcodes.ACC_PUBLIC | Opcodes.ACC_PROTECTED | Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL;
+        if ((access & structure) != (binding.access() & structure)) {
+            diagnostics.add(problem("IMPLEMENTATION_ACCESS_CHANGED", implementationKey, -1,
+                    "Merged implementation changes declared access or dispatch flags: expected="
+                            + binding.access() + " actual=" + access));
+        }
+        if ((implementation.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0 || implementation.instructions.size() == 0) {
+            diagnostics.add(problem("MISSING_IMPLEMENTATION", implementationKey, -1,
+                    "Merged implementation must have a concrete method body"));
+        }
+        if ((owner.access & Opcodes.ACC_INTERFACE) != 0 && (access & (Opcodes.ACC_SYNCHRONIZED | Opcodes.ACC_FINAL)) != 0) {
+            diagnostics.add(problem("INVALID_IMPLEMENTATION_ACCESS", implementationKey, -1,
+                    "Interface methods cannot be final or synchronized"));
+        }
+    }
+
+    private static boolean requiresFinalOverrideCheck(OverwriteBinding binding, MethodNode original) {
+        int access = binding.access();
+        int visibility = Opcodes.ACC_PUBLIC | Opcodes.ACC_PROTECTED | Opcodes.ACC_PRIVATE;
+        return (access & Opcodes.ACC_FINAL) != 0 && (access & (Opcodes.ACC_STATIC | Opcodes.ACC_PRIVATE)) == 0
+                && ((original.access & Opcodes.ACC_FINAL) == 0 || binding.migrates()
+                    || (original.access & visibility) != (access & visibility));
     }
 
     private static byte[] body(MethodNode method) {

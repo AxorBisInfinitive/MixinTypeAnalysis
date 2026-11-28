@@ -1,6 +1,8 @@
 package love.crysh.mixinta.runtime;
 
 import love.crysh.mixinta.analysis.AnalysisMetrics;
+import love.crysh.mixinta.model.MethodKey;
+import love.crysh.mixinta.testsupport.BytecodeFixtures;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -29,6 +31,97 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class TypedOverwriteRuntimeTest {
     @TempDir Path directory;
+
+    @Test
+    void rejectsLateFinalOverridesAndRetainsTheFirstFailure() throws Exception {
+        var bytes = BytecodeFixtures.compile(Map.of(
+                "sample.Subject", "package sample; public class Subject {public int value(){return 1;}}",
+                "child.Child", "package child; public class Child extends sample.Subject {public int value(){return 3;}}"));
+        var subject = love.crysh.mixinta.bytecode.ClassFiles.read(bytes.get("sample/Subject"));
+        love.crysh.mixinta.bytecode.ClassFiles.findMethod(subject, "value", "()I").access |= org.objectweb.asm.Opcodes.ACC_FINAL;
+        var finalMethod = new MethodKey(subject.name, "value", "()I");
+        try (var fixture = new Fixture(directory)) {
+            fixture.set("result", new RuntimeSnapshot(Map.of(subject.name, bytes.get(subject.name)),
+                    Map.of(subject.name, bytes.get(subject.name)), Map.of(subject.name, love.crysh.mixinta.bytecode.ClassFiles.write(subject)),
+                    Set.of(subject.name), Set.of(), Map.of(), Map.of(), Set.of(finalMethod)));
+            fixture.set("representationBatch", false);
+            fixture.set("completionReported", true);
+            fixture.set("batchEnvironment", null);
+            var failure = assertThrows(IllegalStateException.class, () -> publishDefinition("child/Child", bytes.get("child/Child")));
+            assertTrue(failure.getCause().getMessage().contains("FINAL_OVERRIDE_CONFLICT"));
+            assertTrue(failure.getCause().getMessage().contains("sample/Subject.value()I"));
+            fixture.verifyFailure(failure.getCause());
+        }
+    }
+
+    @Test
+    void retainsPublishedDefinitionFailuresForConcurrentObservers() throws Exception {
+        try (var fixture = new Fixture(directory); var executor = Executors.newFixedThreadPool(2)) {
+            MethodKey temporary = new MethodKey("sample/Subject", "mixinta$overwrite$value", "()I");
+            fixture.set("result", new RuntimeSnapshot(Map.of(), Map.of(), Map.of(), Set.of(), Set.of(),
+                    Map.of(temporary, new MethodKey("sample/Subject", "value", "()I")), Map.of()));
+            fixture.set("representationBatch", false);
+            fixture.set("completionReported", true);
+            fixture.set("batchEnvironment", null);
+            fixture.set("batchTransformer", java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
+                    new Class<?>[] {org.spongepowered.asm.mixin.transformer.IMixinTransformer.class},
+                    (proxy, method, arguments) -> { throw new UnsupportedOperationException(method.getName()); }));
+            byte[] bytes = BytecodeFixtures.compile(Map.of("sample.GeneratedLate", "package sample; public class GeneratedLate {}"))
+                    .get("sample/GeneratedLate");
+            var start = new CountDownLatch(1);
+            var observers = new java.util.ArrayList<java.util.concurrent.Future<IllegalStateException>>();
+            for (int observer = 0; observer < 2; observer++) {
+                observers.add(executor.submit(() -> {
+                    assertTrue(start.await(5, TimeUnit.SECONDS));
+                    return assertThrows(IllegalStateException.class, () -> publishDefinition("sample/GeneratedLate", bytes));
+                }));
+            }
+            start.countDown();
+            var first = observers.getFirst().get(5, TimeUnit.SECONDS);
+            var second = observers.getLast().get(5, TimeUnit.SECONDS);
+            assertSame(first.getCause(), second.getCause());
+            assertTrue(first.getCause().getMessage().contains("GENERATED_NORMALIZATION_FAILED"));
+            assertTrue(first.getMessage().contains("phase=READY outputsPublished=true"));
+            var repeated = assertThrows(IllegalStateException.class, () -> publishDefinition("sample/Subject", bytes));
+            assertSame(first.getCause(), repeated.getCause());
+            fixture.verifyFailure(first.getCause());
+            assertTrue(fixture.metrics().getFirst().contains("outputsPublished=true"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void freezesGeneratedRegistrationsBeforeAtomicPublication(boolean duplicate) throws Exception {
+        try (var fixture = new Fixture(directory)) {
+            var info = (org.spongepowered.asm.service.ISyntheticClassInfo) java.lang.reflect.Proxy.newProxyInstance(
+                    getClass().getClassLoader(), new Class<?>[] {org.spongepowered.asm.service.ISyntheticClassInfo.class},
+                    (proxy, method, arguments) -> switch (method.getName()) {
+                        case "getName", "getClassName" -> "sample/Generated";
+                        case "getMixin" -> null;
+                        case "isLoaded" -> false;
+                        default -> throw new UnsupportedOperationException(method.getName());
+                    });
+            var source = new GeneratedClassSources.Source(info, info.getName(), "generator", "", "", info.getName(), "");
+            fixture.set("generatedSources", duplicate ? Map.of(info.getName(), source) : Map.of());
+            fixture.set("generatedSealed", true);
+            fixture.set("definitionVersion", 0L);
+            Field phase = field("phase");
+            @SuppressWarnings({"rawtypes", "unchecked"})
+            Object analyzing = Enum.valueOf((Class) phase.getType(), "ANALYZING");
+            fixture.set("phase", analyzing);
+            var callback = TypedOverwriteRuntime.class.getDeclaredMethod("prepareMixin", Object.class);
+            callback.setAccessible(true);
+            Object event = new Object[] {"generated", new Object(), info};
+            if (duplicate) {
+                assertDoesNotThrow(() -> callback.invoke(null, event));
+                assertNull(field("failure").get(null));
+            } else {
+                var failed = assertThrows(InvocationTargetException.class, () -> callback.invoke(null, event));
+                assertTrue(failed.getCause().getCause().getMessage().contains("GENERATED_SOURCES_CHANGED"));
+                fixture.verifyFailure(failed.getCause().getCause());
+            }
+        }
+    }
 
     @Test
     void keepsPhaseChangesWhenTheLogFilterThrows() throws Exception {
@@ -266,6 +359,17 @@ class TypedOverwriteRuntimeTest {
         try { method.invoke(null, "sample/Outer", loader, domain); }
         catch (InvocationTargetException wrapped) {
             if (wrapped.getCause() instanceof Exception failure) throw failure;
+            throw new AssertionError(wrapped.getCause());
+        }
+    }
+
+    private static void publishDefinition(String name, byte[] bytes) throws Exception {
+        var method = TypedOverwriteRuntime.class.getDeclaredMethod("publishedClass", ClassLoader.class, Object[].class);
+        method.setAccessible(true);
+        try { method.invoke(null, TypedOverwriteRuntime.class.getClassLoader(), new Object[] {name, bytes}); }
+        catch (InvocationTargetException wrapped) {
+            if (wrapped.getCause() instanceof Exception failure) throw failure;
+            if (wrapped.getCause() instanceof Error failure) throw failure;
             throw new AssertionError(wrapped.getCause());
         }
     }
