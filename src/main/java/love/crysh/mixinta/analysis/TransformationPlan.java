@@ -1,7 +1,6 @@
 package love.crysh.mixinta.analysis;
 
 import love.crysh.mixinta.analysis.declaration.Migration;
-import love.crysh.mixinta.analysis.declaration.MixinAnnotations;
 import love.crysh.mixinta.analysis.plan.CallSite;
 import love.crysh.mixinta.analysis.plan.RepresentationPlan;
 import love.crysh.mixinta.analysis.plan.RepresentationPlanApplier;
@@ -130,7 +129,6 @@ public final class TransformationPlan {
             owner.methods.remove(ClassFiles.findMethod(owner, original.name(), original.descriptor()));
             MethodNode replacement = ClassFiles.findMethod(owner, implementation.name(), implementation.descriptor());
             replacement.access = migration.access();
-            replacement.visibleAnnotations.removeIf(annotation -> annotation.desc.equals(MixinAnnotations.TYPED_OVERWRITE));
         }
 
         ClassHierarchy hierarchy = new ClassHierarchy(nodes, resources);

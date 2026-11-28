@@ -76,7 +76,7 @@ static int process(BlockPos position) {
 
 `@TypedOverwrite` 既可声明与原方法描述符一致的普通 overwrite，也可声明参数类型变化。
 
-- 描述符一致时，MixinTA 将声明转换为 Sponge Mixin 的原生 `@Overwrite`，由 Mixin 应用方法。
+- 描述符一致时，MixinTA 保留声明并添加 Sponge Mixin 的原生 `@Overwrite`，由 Mixin 应用方法。
 - 数值 primitive 参数变化时，MixinTA 按 Java 显式 cast 的数值转换规则改写调用点，返回类型保持一致。
 - 引用表示迁移通过 `@ParameterMigration`、`@TypeRule` 和可选的 `@ContainerRule` 声明。分析器跨固定类批次传播类型与存储约束，再生成统一改写计划。
 
@@ -90,6 +90,8 @@ static int process(BlockPos position) {
 | `ContainerRule` | 为自定义容器声明分配、读写、视图等存储行为 |
 
 目标选择器 `method` 使用原方法名和完整 JVM 描述符，例如 `lookup(J)I`。引用类型迁移要求替换方法与目标方法参数数量一致，返回类型保持一致。迁移涉及继承覆盖、开放派发或无法完成的传播时，当前会报告错误。
+
+最终目标方法保留 `@TypedOverwrite` 及其声明参数，`method` 记录改写前的选择器。等描述符覆盖和参数类型迁移均可通过导出的 class 查看原声明。
 
 ## 引用类型与容器传播
 
@@ -134,6 +136,14 @@ public void onInitialize() {
 运行时与核心 API 采用统一的完整分析流程。引用表示迁移在固定输入范围内建立完整的方法数据流和容器摘要，检查调用、存储访问及传播约束。分析失败时汇总诊断，整批输出仅在分析和验证通过后发布。
 
 运行时的 FINE 日志记录来源读取、Fabric 前置处理、Mixin 应用、数据流、容器求解、表示求解、计划、输出验证和批次检查耗时，以及候选类、分析方法、缓存命中和修改类数量。无法读取或解析的参与候选会汇总为 `UNVERIFIABLE_ANALYSIS_INPUT`，附带类名、来源、失败阶段和原因。
+
+添加 JVM 参数 `-Dmixinta.debug.export=true` 可导出 MixinTA 处理后的 class。在 Exp 示例中可通过启动脚本传入。
+
+```powershell
+./exp-fabric/run.ps1 -JvmArgs '-Dmixinta.debug.export=true'
+```
+
+导出目录为进程工作目录下的 `.mixinta.out/class/`，文件按包名排列，例如 `.mixinta.out/class/love/crysh/exp/Util.class`。迁移批次成功发布后导出目标类及实际改写的调用方、规则桥接归属类，等描述符覆盖在目标类实际定义前导出。文件直接使用最终字节码，可通过 `javap -c -p` 查看。同名文件会被覆盖，其他已有导出文件保留。写入失败通过 Logger 报告。
 
 当前运行时支持单个 Knot ClassLoader 的启动可枚举来源，依赖 JVM 动态附加支持，MixinTA 需要从打包 JAR 加载。实际需要改写的类若已定义，或实际字节码与分析快照不一致，会形成启动诊断。发布后出现的旧描述符引用和新增 Mixin 配置也会受到检查。表示迁移批次发布后，会拒绝冻结输入之外新出现的业务类，以避免未经分析的共享存储访问。安装 MixinTA 会先连接发现设施，无生效 TA 声明时跳过分析，仅有等描述符覆盖时跳过全局迁移分析。
 

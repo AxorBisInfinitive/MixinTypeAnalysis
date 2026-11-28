@@ -42,6 +42,59 @@ class RuntimeInitializationIT {
     @TempDir
     Path temporary;
 
+    @ParameterizedTest
+    @ValueSource(strings = {"disabled", "inactive", "local", "global", "failed"})
+    void exportsOnlySuccessfulFinalTransformations(String scope) throws Exception {
+        List<String> options = new ArrayList<>();
+        options.add("-Dmixinta.debug.export=" + !scope.equals("disabled"));
+        if (scope.equals("inactive")) options.add("-Dprobe.noDeclarations=true");
+        if (scope.equals("local")) options.add("-Dprobe.discovery=unchanged");
+        if (scope.equals("failed")) options.add("-Dprobe.brokenInput=true");
+        String scenario = "export-" + scope;
+        Result result = launch(scenario, "", Map.of(), List.of(), false, options);
+        Path output = temporary.resolve(scenario).resolve(".mixinta.out/class");
+        if (scope.equals("failed")) {
+            result.failureBeforeBusiness("UNVERIFIABLE_ANALYSIS_INPUT", "outputsPublished=false");
+            assertFalse(Files.exists(output));
+            return;
+        }
+        result.success();
+        if (scope.equals("disabled") || scope.equals("inactive")) {
+            assertFalse(Files.exists(output));
+            return;
+        }
+        Set<String> exported;
+        try (var files = Files.walk(output)) {
+            exported = files.filter(Files::isRegularFile).map(output::relativize)
+                    .map(path -> path.toString().replace('\\', '/')).collect(Collectors.toSet());
+        }
+        assertEquals(scope.equals("local") ? Set.of("fixture/business/Subject.class")
+                : Set.of("fixture/business/Subject.class", "fixture/business/Caller.class"), exported);
+        ClassNode target = new ClassNode();
+        new ClassReader(Files.readAllBytes(output.resolve("fixture/business/Subject.class"))).accept(target, 0);
+        String descriptor = scope.equals("local") ? "(II)I" : "(DD)I";
+        var replacement = target.methods.stream().filter(method -> method.name.equals("div"))
+                .findFirst().orElseThrow();
+        assertEquals(descriptor, replacement.desc);
+        var declaration = replacement.visibleAnnotations.stream()
+                .filter(annotation -> annotation.desc.equals("Llove/crysh/mixinta/anno/TypedOverwrite;"))
+                .findFirst().orElseThrow();
+        assertEquals("div(II)I", declaration.values.get(declaration.values.indexOf("method") + 1));
+        assertTrue(replacement.visibleAnnotations.stream().anyMatch(annotation ->
+                annotation.desc.equals("Lorg/spongepowered/asm/mixin/transformer/meta/MixinMerged;")));
+        if (scope.equals("local")) {
+            assertTrue(java.util.Arrays.stream(replacement.instructions.toArray())
+                    .anyMatch(instruction -> instruction.getOpcode() == Opcodes.ISUB));
+        } else {
+            ClassNode caller = new ClassNode();
+            new ClassReader(Files.readAllBytes(output.resolve("fixture/business/Caller.class"))).accept(caller, 0);
+            var run = caller.methods.stream().filter(method -> method.name.equals("run")).findFirst().orElseThrow();
+            assertEquals(2, java.util.Arrays.stream(run.instructions.toArray())
+                    .filter(instruction -> instruction.getOpcode() == Opcodes.I2D).count());
+            assertFalse(target.methods.stream().anyMatch(method -> method.name.equals("div") && method.desc.equals("(II)I")));
+        }
+    }
+
     @Test
     void startsInLanguageAdapterAndMigratesModClassesWithoutManualInitialization() throws Exception {
         Result result = launch("automatic", "", Map.of(), List.of(), false, List.of());
@@ -1210,7 +1263,8 @@ class RuntimeInitializationIT {
                 + (bootstrapClasses == null ? "" : File.pathSeparator + bootstrapClasses));
         command.add(bootstrapClasses == null ? "love.crysh.exp.fabric.Launcher" : "fixture.bootstrap.ClientLauncher");
         Path log = root.resolve("child.log");
-        Process child = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile()).start();
+        Process child = new ProcessBuilder(command).directory(root.toFile())
+                .redirectErrorStream(true).redirectOutput(log.toFile()).start();
         try {
             assertTrue(child.waitFor(45, TimeUnit.SECONDS), "Probe JVM timed out, log at " + log);
         } finally {

@@ -38,6 +38,7 @@ public final class TypedOverwriteRuntime {
 
     private static final ClassLoader LOADER = TypedOverwriteRuntime.class.getClassLoader();
     private static final Logger LOG = Logger.getLogger("love.crysh.mixinta.runtime");
+    private static final DebugClassExporter EXPORTER = DebugClassExporter.configured();
     private static final Object MONITOR = new Object();
     private static final Set<String> PARTICIPANTS = ConcurrentHashMap.newKeySet();
     private static final MixinDiscovery DISCOVERY = new MixinDiscovery();
@@ -63,6 +64,7 @@ public final class TypedOverwriteRuntime {
     private static volatile Phase phase = Phase.NEW;
     private static volatile PreparedOverwrites prepared;
     private static boolean representationBatch;
+    private static Set<String> declarationTargets = Set.of();
     private static Map<String, byte[]> analysisInputs = Map.of();
     private static Thread owner;
     private static AgentBootstrap.Connection agent;
@@ -298,6 +300,8 @@ public final class TypedOverwriteRuntime {
             var configurations = DISCOVERY.configurationSnapshot(transformer);
             if (!configurations.pending().isEmpty()) throw fail("MIXIN_CONFIGURATION_NOT_READY", "processor has pending configurations");
             var bindings = DISCOVERY.bind(configurations);
+            declarationTargets = bindings.targets().values().stream().flatMap(List::stream)
+                    .collect(java.util.stream.Collectors.toUnmodifiableSet());
             premises = new BatchPremises(batchEnvironment, batchTransformer, sourceState, configurations, sourceIndex.sources());
             PARTICIPANTS.clear();
             PROTECTION.clear();
@@ -401,6 +405,7 @@ public final class TypedOverwriteRuntime {
             } finally {
                 METRICS.add(AnalysisMetrics.Stage.PUBLISH, System.nanoTime() - publishStarted);
             }
+            EXPORTER.export(snapshot, declarationTargets);
         } finally {
             analysisNanos += System.nanoTime() - started;
         }
@@ -591,6 +596,8 @@ public final class TypedOverwriteRuntime {
             checkConfiguration();
             checkDefinition(name, loader,
                     arguments.length > 2 && arguments[2] instanceof java.security.ProtectionDomain domain ? domain : null);
+            checkedReturn(null);
+            if (declarationTargets.contains(name)) EXPORTER.export(name, bytes);
             return checkedReturn(null);
         }
         RuntimeSnapshot snapshot;

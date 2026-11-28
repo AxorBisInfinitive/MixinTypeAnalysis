@@ -100,7 +100,11 @@ class TypedOverwriteAnalyzerTest {
         MethodNode method = ClassFiles.findMethod(prepared, "div", "(II)I");
         AnnotationNode nativeOverwrite = ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.OVERWRITE);
         assertNotNull(nativeOverwrite);
-        assertNull(ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_OVERWRITE));
+        AnnotationNode declaration = ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_OVERWRITE);
+        assertNotNull(declaration);
+        assertEquals("div(II)I", ClassFiles.value(declaration, "method", null));
+        assertEquals(List.of("fallback"), ClassFiles.value(declaration, "aliases", null));
+        assertEquals("FEATURE(1)", ClassFiles.value(declaration, "constraints", null));
         assertEquals(List.of("fallback"), ClassFiles.value(nativeOverwrite, "aliases", null));
         assertEquals(false, ClassFiles.value(nativeOverwrite, "remap", true));
         assertEquals("FEATURE(1)", ClassFiles.value(nativeOverwrite, "constraints", null));
@@ -142,12 +146,18 @@ class TypedOverwriteAnalyzerTest {
     }
 
     @Test
-    void producesTheSameMixinBytesAsAnOrdinaryOverwrite() {
+    void retainsTheDeclarationAlongsideAnEquivalentNativeOverwrite() {
         String typed = "@TypedOverwrite(remap = false, constraints = \"FEATURE(1)\") public static int div(int a, int b) { return a * b; }";
         var fixture = BytecodeFixtures.fixture(ORIGINAL, typed);
         var nativeFixture = BytecodeFixtures.fixture(ORIGINAL, typed.replace("@TypedOverwrite", "@org.spongepowered.asm.mixin.Overwrite"));
         byte[] expected = ClassFiles.write(ClassFiles.read(nativeFixture.mixins().get("sample/SubjectMixin")));
-        assertArrayEquals(expected, fixture.prepare().mixins().get("sample/SubjectMixin"));
+        ClassNode prepared = ClassFiles.read(fixture.prepare().mixins().get("sample/SubjectMixin"));
+        MethodNode method = ClassFiles.findMethod(prepared, "div", "(II)I");
+        assertNotNull(ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_OVERWRITE));
+        new TypedOverwriteAnalyzer().projectDeclarations(prepared, List.of("sample/Subject"));
+        assertEquals(1, method.visibleAnnotations.stream().filter(annotation -> annotation.desc.equals(MixinAnnotations.OVERWRITE)).count());
+        method.visibleAnnotations.removeIf(annotation -> annotation.desc.equals(MixinAnnotations.TYPED_OVERWRITE));
+        assertArrayEquals(expected, ClassFiles.write(prepared));
     }
 
     @Test
@@ -175,7 +185,7 @@ class TypedOverwriteAnalyzerTest {
         MethodNode implementation = ClassFiles.findMethod(transformed, "div", "(DD)I");
         assertNotNull(implementation);
         assertEquals(0, implementation.access & Opcodes.ACC_SYNTHETIC);
-        assertNull(ClassFiles.annotation(implementation.visibleAnnotations, MixinAnnotations.TYPED_OVERWRITE));
+        assertNotNull(ClassFiles.annotation(implementation.visibleAnnotations, MixinAnnotations.TYPED_OVERWRITE));
         assertEquals(25, invoke(result, "sample.Subject", "run"));
         assertArrayEquals(plan.apply().get("sample/Subject"), result.get("sample/Subject"));
         assertNotNull(ClassFiles.findMethod(ClassFiles.read(afterMixins.get("sample/Subject")), "div", "(II)I"));

@@ -17,6 +17,7 @@ release.properties
 *.ear
 hs_err_pid*
 replay_pid*
+.mixinta.out/
 
 # ==============================
 # IntelliJ IDEA

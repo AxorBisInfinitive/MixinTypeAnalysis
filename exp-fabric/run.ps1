@@ -2,7 +2,8 @@ param(
     [string]$ExpJar = (Join-Path (Split-Path $PSScriptRoot -Parent) 'exp/target/exp-0.1.0-Snapshot.jar'),
     [string]$RunDirectory = (Join-Path $PSScriptRoot 'run'),
     [int]$Port = 0,
-    [string[]]$AppArgs = @()
+    [string[]]$AppArgs = @(),
+    [string[]]$JvmArgs = @()
 )
 
 $launcherJar = Join-Path $PSScriptRoot 'target/exp-fabric-0.1.0-Snapshot.jar'
@@ -27,7 +28,7 @@ if (-not $libraries) {
 
 $classPathEntries = @($launcherJar) + @($libraries | ForEach-Object FullName)
 $classPath = $classPathEntries -join [System.IO.Path]::PathSeparator
-$javaArguments = @(
+$javaArguments = @($JvmArgs) + @(
     "-Dexp.fabric.jar=$([System.IO.Path]::GetFullPath($ExpJar))",
     "-Dexp.fabric.runDir=$RunDirectory",
     '-cp',

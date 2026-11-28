@@ -98,6 +98,7 @@ public final class TypedOverwriteAnalyzer {
                     continue;
                 }
                 boolean nativeOverwrite = true;
+                List<String> nativeAliases = new ArrayList<>();
                 for (String targetName : targetNames) {
                     ClassNode target = targets.get(targetName);
                     if (target == null) {
@@ -114,7 +115,7 @@ public final class TypedOverwriteAnalyzer {
                             diagnostics.add(problem("INVALID_REPRESENTATION_RULE", location, "Unchanged descriptor has parameter migration declarations"));
                         }
                         if (!original.name.equals(method.name)) {
-                            addAlias(annotation, original.name);
+                            nativeAliases.add(original.name);
                         }
                         continue;
                     }
@@ -137,9 +138,7 @@ public final class TypedOverwriteAnalyzer {
                     migrations.add(new Migration(originalKey, implementationKey, method.access, representations));
                 }
                 if (nativeOverwrite) {
-                    annotation.desc = MixinAnnotations.OVERWRITE;
-                    removeValue(annotation, "method");
-                    removeValue(annotation, "parameters");
+                    addNativeOverwrite(method, annotation, nativeAliases);
                 } else if (syntheticImplementations && (method.access & Opcodes.ACC_STATIC) != 0
                         && (method.access & Opcodes.ACC_PRIVATE) == 0) {
                     // Mixin 会重命名非 public synthetic 方法，最终 access 从声明快照恢复。
@@ -184,10 +183,7 @@ public final class TypedOverwriteAnalyzer {
                 }
             }
             if (nativeOverwrite) {
-                for (String alias : aliases) if (!alias.equals(method.name)) addAlias(annotation, alias);
-                annotation.desc = MixinAnnotations.OVERWRITE;
-                removeValue(annotation, "method");
-                removeValue(annotation, "parameters");
+                addNativeOverwrite(method, annotation, aliases);
             }
         }
     }
@@ -322,6 +318,16 @@ public final class TypedOverwriteAnalyzer {
             values.forEach(value -> names.add(((String) value).replace('.', '/')));
         }
         return names.stream().distinct().toList();
+    }
+
+    private static void addNativeOverwrite(MethodNode method, AnnotationNode declaration, List<String> aliases) {
+        if (ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.OVERWRITE) != null) return;
+        AnnotationNode overwrite = new AnnotationNode(MixinAnnotations.OVERWRITE);
+        declaration.accept(overwrite);
+        for (String alias : aliases) if (!alias.equals(method.name)) addAlias(overwrite, alias);
+        removeValue(overwrite, "method");
+        removeValue(overwrite, "parameters");
+        method.visibleAnnotations.add(overwrite);
     }
 
     private static void removeValue(AnnotationNode annotation, String name) {
