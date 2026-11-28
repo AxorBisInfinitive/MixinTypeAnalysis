@@ -89,6 +89,66 @@ class TypedOverwriteRuntimeTest {
         }
     }
 
+    @Test
+    void letsUntrackedMixinGenerationPassAfterAnUnpublishedFailure() throws Exception {
+        try (var fixture = new Fixture(directory)) {
+            fixture.set("result", null);
+            var cause = new IllegalStateException("analysis failed before publication");
+            retain(cause);
+            byte[] input = {1, 2, 3};
+            Object[] event = {null, "com.sun.java.swing.plaf.windows.WindowsLookAndFeel", "generation", new Object()};
+
+            assertNull(transformEvent(event, input));
+            assertSame(cause, failureCause());
+            assertEquals("FAILED", field("phase").get(null).toString());
+
+            fixture.participants.add("sample/GeneratedParticipant");
+            event[1] = "sample.GeneratedParticipant";
+            var rejected = assertThrows(IllegalStateException.class, () -> transformEvent(event, input));
+            assertSame(cause, rejected.getCause());
+            fixture.verifyFailure(cause);
+        }
+    }
+
+    @Test
+    void letsUntrackedGenerationHookPassAfterAnUnpublishedFailure() throws Exception {
+        try (var fixture = new Fixture(directory)) {
+            fixture.set("result", null);
+            var cause = new IllegalStateException("analysis failed before publication");
+            retain(cause);
+            Object[] event = {"generation", new Object(), new Object(),
+                    "com.sun.java.swing.plaf.windows.WindowsLookAndFeel", new org.objectweb.asm.tree.ClassNode(), false};
+
+            assertEquals(false, prepareEvent(event));
+            assertSame(cause, failureCause());
+
+            fixture.participants.add("sample/GeneratedParticipant");
+            event[3] = "sample.GeneratedParticipant";
+            var rejected = assertThrows(IllegalStateException.class, () -> prepareEvent(event));
+            assertSame(cause, rejected.getCause());
+            fixture.verifyFailure(cause);
+        }
+    }
+
+    @Test
+    void letsUnrelatedDefinitionsPassAfterAnUnpublishedFailure() throws Exception {
+        try (var fixture = new Fixture(directory)) {
+            fixture.set("result", null);
+            var bytes = BytecodeFixtures.compile(Map.of(
+                    "sample.Unrelated", "package sample; public class Unrelated {}",
+                    "sample.Participant", "package sample; public class Participant {}"));
+            var cause = new IllegalStateException("analysis failed before publication");
+            retain(cause);
+
+            assertDoesNotThrow(() -> publishDefinition("sample/Unrelated", bytes.get("sample/Unrelated")));
+            fixture.participants.add("sample/Participant");
+            var rejected = assertThrows(IllegalStateException.class,
+                    () -> publishDefinition("sample/Participant", bytes.get("sample/Participant")));
+            assertSame(cause, rejected.getCause());
+            fixture.verifyFailure(cause);
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void freezesGeneratedRegistrationsBeforeAtomicPublication(boolean duplicate) throws Exception {
@@ -374,6 +434,41 @@ class TypedOverwriteRuntimeTest {
         }
     }
 
+    private static byte[] transformEvent(Object[] arguments, byte[] input) throws Exception {
+        var method = TypedOverwriteRuntime.class.getDeclaredMethod("transformEvent", Object[].class, byte[].class);
+        method.setAccessible(true);
+        try { return (byte[]) method.invoke(null, arguments, input); }
+        catch (InvocationTargetException wrapped) {
+            if (wrapped.getCause() instanceof Exception failure) throw failure;
+            if (wrapped.getCause() instanceof Error failure) throw failure;
+            throw new AssertionError(wrapped.getCause());
+        }
+    }
+
+    private static Object prepareEvent(Object[] event) throws Exception {
+        var method = TypedOverwriteRuntime.class.getDeclaredMethod("prepareMixin", Object.class);
+        method.setAccessible(true);
+        try { return method.invoke(null, (Object) event); }
+        catch (InvocationTargetException wrapped) {
+            if (wrapped.getCause() instanceof Exception failure) throw failure;
+            if (wrapped.getCause() instanceof Error failure) throw failure;
+            throw new AssertionError(wrapped.getCause());
+        }
+    }
+
+    private static void retain(Throwable cause) throws Exception {
+        var method = TypedOverwriteRuntime.class.getDeclaredMethod("retain", Throwable.class);
+        method.setAccessible(true);
+        method.invoke(null, cause);
+    }
+
+    private static Throwable failureCause() throws Exception {
+        Object failure = field("failure").get(null);
+        var cause = failure.getClass().getDeclaredMethod("cause");
+        cause.setAccessible(true);
+        return (Throwable) cause.invoke(failure);
+    }
+
     private static Object invoke(String name, String... arguments) throws Exception {
         Class<?>[] types = new Class<?>[arguments.length];
         java.util.Arrays.fill(types, String.class);
@@ -403,6 +498,8 @@ class TypedOverwriteRuntimeTest {
         final Map<Field, Object> saved = new LinkedHashMap<>();
         final Set<String> frozenInputs;
         final Set<String> frozenBefore;
+        final Set<String> participants;
+        final Set<String> participantsBefore;
         final Logger logger = Logger.getLogger("love.crysh.mixinta.runtime");
         final Level level = logger.getLevel();
         final boolean parentHandlers = logger.getUseParentHandlers();
@@ -423,6 +520,11 @@ class TypedOverwriteRuntimeTest {
             var frozen = (Set<String>) field("FROZEN_INPUTS").get(null);
             frozenInputs = frozen;
             frozenBefore = Set.copyOf(frozen);
+            @SuppressWarnings("unchecked")
+            var currentParticipants = (Set<String>) field("PARTICIPANTS").get(null);
+            participants = currentParticipants;
+            participantsBefore = Set.copyOf(currentParticipants);
+            participants.clear();
             loader = new FakeKnot(directory);
             changed = directory.resolve("changed/sample/Outer.class").toUri().toURL();
             loader.resolve = name -> changed;
@@ -489,6 +591,8 @@ class TypedOverwriteRuntimeTest {
             for (var entry : saved.entrySet()) entry.getKey().set(null, entry.getValue());
             frozenInputs.clear();
             frozenInputs.addAll(frozenBefore);
+            participants.clear();
+            participants.addAll(participantsBefore);
             loader.close();
         }
     }

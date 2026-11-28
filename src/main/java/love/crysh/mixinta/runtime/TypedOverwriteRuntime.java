@@ -178,13 +178,18 @@ public final class TypedOverwriteRuntime {
     private static byte[] transformEvent(Object[] arguments, byte[] input) {
         if (arguments.length == 4) {
             if (phase == Phase.NEW || phase == Phase.BOOTSTRAPPING || phase == Phase.INACTIVE || GENERATION_QUERY.get() != null) return null;
+            String name = ((String) arguments[1]).replace('.', '/');
+            Failure stopped = failure;
+            if (stopped != null && !PARTICIPANTS.contains(name) && !GENERATED_CACHE.contains(name)) return null;
             GENERATION_QUERY.set(true);
             try {
                 Object active = MixinEnvironment.getCurrentEnvironment().getActiveTransformer();
                 if (arguments[0] != active) return null;
-                String name = ((String) arguments[1]).replace('.', '/');
                 synchronized (MONITOR) {
-                    checkFailure();
+                    if (failure != null) {
+                        if (!PARTICIPANTS.contains(name) && !GENERATED_CACHE.contains(name)) return null;
+                        checkFailure();
+                    }
                     checkGenerationContext(active, arguments[3]);
                     var source = GeneratedClassSources.snapshot((IMixinTransformer) active).get(name);
                     if (source == null) {
@@ -278,6 +283,7 @@ public final class TypedOverwriteRuntime {
 
     private static Object prepareMixin(Object value) {
         Object[] event = (Object[]) value;
+        if (failure != null) return afterFailure(event);
         try {
             checkFailure();
             if (owner != null && owner != Thread.currentThread()) {
@@ -335,6 +341,25 @@ public final class TypedOverwriteRuntime {
             retain(cause);
             throw failureException();
         }
+    }
+
+    private static Object afterFailure(Object[] event) {
+        return switch ((String) event[0]) {
+            case "generation", "generation-failed", "generation-missing" -> {
+                String name = ((String) event[3]).replace('.', '/');
+                if (PARTICIPANTS.contains(name) || GENERATED_CACHE.contains(name)) checkFailure();
+                yield false;
+            }
+            case "generated" -> {
+                var info = (org.spongepowered.asm.service.ISyntheticClassInfo) event[2];
+                if (PARTICIPANTS.contains(info.getName()) || GENERATED_CACHE.contains(info.getName())) checkFailure();
+                yield null;
+            }
+            case "static" -> false;
+            case "validation", "application" -> event[2];
+            case "configuration" -> null;
+            default -> event[2];
+        };
     }
 
     private static boolean generationEvent(Object[] event) throws Throwable {
@@ -768,10 +793,13 @@ public final class TypedOverwriteRuntime {
                 return checkedReturn(null);
             }
             if (arguments.length > 2 && arguments[2] instanceof java.security.ProtectionDomain domain) recordSupport(name, domain);
-            checkFailure();
             RuntimeSnapshot snapshot;
             synchronized (MONITOR) {
-                checkFailure();
+                Failure stopped = failure;
+                if (stopped != null) {
+                    if (stopped.published() || protectsDefinition(name, bytes)) checkFailure();
+                    return null;
+                }
                 snapshot = result;
                 if (snapshot == null) {
                     DEFINITION_INPUTS.put(name, bytes.clone());
