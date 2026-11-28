@@ -5,14 +5,13 @@ public final class Main {
     }
 
     public static void main(String[] args) {
-        Helper.method1();
-        method2();
-    }
+        long primary = Scenario.run(true, 4);
+        long secondary = Scenario.run(false, 5);
+        long combined = Scenario.runAll();
 
-    private static void method2() {
-        BlockPos blockPos = new BlockPos(16L);
-        long packed = blockPos.asLong();
-        System.out.println(Util.lookup(packed));
+        System.out.println("PRIMARY=" + primary);
+        System.out.println("SECONDARY=" + secondary);
+        System.out.println("COMBINED=" + combined);
     }
 
     public record BlockPos(long packed) {
