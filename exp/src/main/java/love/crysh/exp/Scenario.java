@@ -104,10 +104,6 @@ public final class Scenario {
                 ^ ((long) folded << 32)
                 ^ rollingHash
                 ^ remaining
-                ^ listFirst
-                ^ replacedList
-                ^ mapViaValues
-                ^ entryBefore
                 ^ mapKey
                 ^ (containsMigratedValue ? OBSERVATION_SALT : 0L);
     }

@@ -1,5 +1,6 @@
 package love.crysh.mixinta.analysis.declaration;
 
+import love.crysh.mixinta.analysis.container.ContainerContract;
 import love.crysh.mixinta.anno.TypeRule;
 import love.crysh.mixinta.bytecode.ClassFiles;
 import love.crysh.mixinta.bytecode.ClassHierarchy;
@@ -56,6 +57,7 @@ public final class RepresentationRuleReader {
             List<Diagnostic> diagnostics, Map<String, List<String>> effectiveTargets) {
         List<RepresentationMigration> result = new ArrayList<>();
         Set<Integer> claimed = new HashSet<>();
+        Map<String, List<ContainerContract>> containerRules = new java.util.HashMap<>();
         Type[] before = Type.getArgumentTypes(target.descriptor());
         Type[] after = Type.getArgumentTypes(implementation.desc);
         for (AnnotationNode declaration : parameters(annotation)) {
@@ -150,15 +152,16 @@ public final class RepresentationRuleReader {
                     rules.add(new RepresentationRule(ruleId, version, kind, source, key, binding, boundParameter, mergedOwner));
                 }
                 rules.sort(java.util.Comparator.comparing(RepresentationRule::id));
+                List<ContainerContract> containers = containerRules.get(owner);
+                if (containers == null) {
+                    containers = ContainerRuleReader.read(ruleClass, hierarchy, target, -1, diagnostics);
+                    containerRules.put(owner, containers);
+                }
                 result.add(new RepresentationMigration(id, target, parameter, after[parameter], owner, rules,
-                        ContainerRuleReader.read(ruleClass, hierarchy, target, parameter, diagnostics)));
+                        containers));
             } catch (RuntimeException failure) {
                 diagnostics.add(new Diagnostic("INVALID_REPRESENTATION_RULE", target, -1, parameter, failure.getMessage()));
             }
-        }
-        if (result.size() > 1) {
-            diagnostics.add(new Diagnostic("MULTI_PARAMETER_REPRESENTATION_NOT_IMPLEMENTED", target, -1, -1,
-                    "The first propagation implementation accepts one representation parameter per overwrite"));
         }
         return result;
     }

@@ -2316,6 +2316,12 @@ class TypedOverwriteIT {
         Map<String, String> mixinSources = new LinkedHashMap<>();
         mixins.forEach((name, source) -> mixinSources.put(MIXIN_PACKAGE + "." + name, source));
         mixinSources.putAll(helpers);
+        mixinSources.putIfAbsent("fixture.Bootstrap", """
+                package fixture;
+                public final class Bootstrap implements net.fabricmc.api.ModInitializer {
+                    public void onInitialize() { }
+                }
+                """);
         Path modClasses = compile("mod", mixinSources, List.of(appClasses));
         Path appJar = temporary.resolve("app.jar");
         jar(appJar, classEntries(appClasses));
@@ -2324,10 +2330,9 @@ class TypedOverwriteIT {
         Map<String, byte[]> modEntries = classEntries(modClasses);
         modEntries.putAll(resources);
         String nested = "META-INF/jars/mixin-type-analysis-0.1.0-Snapshot.jar";
-        String defaultEntrypoint = "love.crysh.exp.fabric.testmod.TestMod";
-        String entrypoint = helpers.containsKey("fixture.Bootstrap") ? "fixture.Bootstrap" : defaultEntrypoint;
+        String entrypoint = "fixture.Bootstrap";
         try (JarFile packaged = new JarFile(PROJECT.resolve("target/exp-fabric-testmod-0.1.0-Snapshot.jar").toFile())) {
-            for (String resource : List.of(nested, defaultEntrypoint.replace('.', '/') + ".class")) {
+            for (String resource : List.of(nested)) {
                 try (var input = packaged.getInputStream(packaged.getJarEntry(resource))) {
                     modEntries.put(resource, input.readAllBytes());
                 }

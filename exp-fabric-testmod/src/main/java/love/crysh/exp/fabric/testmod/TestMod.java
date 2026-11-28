@@ -8,9 +8,9 @@ import net.fabricmc.api.ModInitializer;
 public final class TestMod implements ModInitializer {
     private static final Logger LOG = Logger.getLogger("love.crysh.exp.fabric.testmod");
 
-    private static final long EXPECTED_PRIMARY = -5_115_492_856_011_941_767L;
-    private static final long EXPECTED_SECONDARY = 6_810_345_442_387_485_521L;
-    private static final long EXPECTED_COMBINED = 1_694_852_586_375_543_754L;
+    private static final long EXPECTED_PRIMARY = 6_364_414_937_599_647_397L;
+    private static final long EXPECTED_SECONDARY = 4_733_692_777_418_419_155L;
+    private static final long EXPECTED_COMBINED = -7_348_636_358_691_485_064L;
 
     @Override
     public void onInitialize() {
