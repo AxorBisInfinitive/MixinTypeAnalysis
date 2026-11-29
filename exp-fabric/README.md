@@ -1,30 +1,53 @@
-# Exp Fabric
+# Exp Fabric Launcher
 
-`exp-fabric` 是通过 Fabric Loader 启动 `exp` 的独立桥接工程，使用 Fabric Loader 0.20.1 及其 Mixin 0.8.7 运行时。此工程用于验证 Loader、模组入口、Mixin 注入和模组内 ASM Agent 的启动链路。
+`exp-fabric` 是本仓库的独立验证启动器。它实现 Fabric Loader 的 `GameProvider`，将普通 Java 工程 `exp` 作为待加载应用，并让 Loader 在应用其 Mixin 与 MixinTA 模组后启动业务入口。它是测试桥接工程，不是 Minecraft，也不是生产模组 API。
 
-## 构建
+## 启动链路
 
-在仓库根目录依次构建主工程、业务工程、桥接工程和验证模组。
+启动器通过 `exp-fabric/src/main/resources/META-INF/services/` 注册 `ExpFabricProvider`，配置 Exp JAR 和运行目录，交给 Fabric Knot 加载验证模组，最后调用 `love.crysh.exp.Main`。
+
+验证模组里的 Mixin 会修改 `Util` 方法。模组入口验证跨方法和容器传播结果，并启动 MixinTA 的 Agent 场景。这样可在没有 Minecraft 的情况下验证 Fabric Loader、Mixin、JiJ 和字节码转换链路。
+
+Exp 的 SLF4J 与 Log4j2 配置由 Exp runtime 提供。`run.ps1` 将其与 Loader 运行依赖组合，并把 Fabric 的 Log4j handler 接入 Loader 日志系统。
+
+## 构建和运行
+
+从仓库根目录执行。首次构建或更新上游工程产物时，按依赖顺序安装根工程和 Exp，再打包桥接器和验证模组：
 
 ```powershell
-mvn clean install
-mvn -f exp/pom.xml clean install
-mvn -f exp-fabric/pom.xml clean package
-mvn -f exp-fabric-testmod/pom.xml clean package
+mvn -DskipTests install
+mvn -DskipTests -f exp/pom.xml install
+mvn -DskipTests -f exp-fabric/pom.xml package
+mvn -DskipTests -f exp-fabric-testmod/pom.xml package
 ```
 
-`exp-fabric-testmod` 以 `provided` 依赖 `love.crysh:exp:0.1.0-Snapshot`，所以先安装 `exp` 可让 IDE 解析 `Main` 及其 sources JAR。此依赖只用于编译，不会打入验证模组。运行时业务 JAR 由 `exp-fabric` 加入 Knot classpath。
-
-Exp 在 `exp/target/runtime/` 生成独立日志运行时，其中包含 `exp/pom.xml` 声明的 SLF4J、Log4j2 依赖和 `log4j2.xml`。`run.ps1` 在启动 Knot 前设置日志配置，并把这些依赖与 Fabric Loader 运行依赖一同交给启动 JVM。`ExpFabricProvider` 使用 Fabric 的内置日志缓冲，并在初始化阶段安装 Log4j handler。替换 `-ExpJar` 时，使用 `-ExpRuntimeDirectory` 指定与之匹配的日志运行时目录。
-
-`exp-fabric-testmod` 以 `compile` scope 依赖主工程 `love.crysh:mixin-type-analysis:0.1.0-Snapshot`，并将其 JAR 嵌入 `META-INF/jars/`。Fabric Loader 根据 testmod 的 `fabric.mod.json` 发现并加载 `mixinta` 模组。
-
-## 运行
-
-在仓库根目录执行。
+启动示例：
 
 ```powershell
 ./exp-fabric/run.ps1
 ```
 
-脚本会将验证模组复制到 `exp-fabric/run/mods/`，并组合 `exp-fabric/target/lib/` 和 `exp/target/runtime/lib/` 中的运行依赖。`MainMixin` 会将 `Main.add` 改为乘法。模组入口会通过辅助 JVM 附加 Agent，在 `Main` 首次加载时将 `Main.div` 改为双精度浮点除法，同时更新其返回类型、调用点、局部变量和 `println(double)` 重载。当前示例最终输出 `9.0`。
+脚本默认读取 `exp/target/exp-0.1.0-Snapshot.jar`、`exp/target/runtime/`、`exp-fabric/target/` 和 `exp-fabric-testmod/target/` 下的构建产物，并将验证模组复制到 `exp-fabric/run/mods/`。
+
+常用参数：
+
+| 参数 | 用途 |
+| --- | --- |
+| `-ExpJar` | 指定要加载的业务 JAR |
+| `-ExpRuntimeDirectory` | 指定与业务 JAR 对应的日志运行时目录 |
+| `-RunDirectory` | 指定 Fabric 和 Exp 的运行目录 |
+| `-JvmArgs` | 传入 JVM 参数，例如 `-Dmixinta.debug.export=true` |
+| `-AppArgs` | 传入 Exp 主程序参数 |
+| `-Port` | 设置 `exp.port` 系统属性 |
+
+导出字节码的示例：
+
+```powershell
+./exp-fabric/run.ps1 -JvmArgs '-Dmixinta.debug.export=true'
+```
+
+结果写入启动进程工作目录下的 `.mixinta.out/class/`。可使用 `javap -c -p` 检查导出的 class。
+
+## 集成测试
+
+Fabric 集成测试由 [exp-fabric-testmod](../exp-fabric-testmod/README.md) 管理。此工程本身没有独立的 Failsafe 测试套件。日常改动应定向运行相关验证，完整套件仅用于高影响运行时改动或明确要求的回归。
