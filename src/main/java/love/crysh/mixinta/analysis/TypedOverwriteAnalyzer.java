@@ -164,20 +164,27 @@ public final class TypedOverwriteAnalyzer {
                     if ((method.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0 || method.instructions.size() == 0) {
                         diagnostics.add(problem("MISSING_IMPLEMENTATION", location, method.name));
                     }
-                    if (original.desc.equals(method.desc)) {
-                        if (!((List<?>) ClassFiles.value(annotation, "parameters", List.of())).isEmpty()) {
-                            diagnostics.add(problem("INVALID_REPRESENTATION_RULE", location, "Unchanged descriptor has parameter migration declarations"));
-                        }
-                        continue;
-                    }
                     MethodKey targetKey = new MethodKey(target.name, original.name, original.desc);
                     List<RepresentationMigration> representations = RepresentationRuleReader.read(annotation, targetKey, method,
-                            targets, mixins, hierarchy, diagnostics, effectiveTargets);
-                    validateMigration(target, original, method, location, matchingName, hierarchy, representations, diagnostics);
-                    if (targetNames.size() > 1) {
+                            mixin.name, targets, mixins, hierarchy, diagnostics, effectiveTargets);
+                    boolean parameterMigration = representations.stream().anyMatch(value -> !value.returnContainer());
+                    boolean returnMigration = representations.stream().anyMatch(RepresentationMigration::returnContainer);
+                    if (original.desc.equals(method.desc) && parameterMigration) {
+                        diagnostics.add(problem("INVALID_REPRESENTATION_RULE", location,
+                                "Unchanged descriptor has parameter migration declarations"));
+                    }
+                    if (!original.desc.equals(method.desc)) {
+                        validateMigration(target, original, method, location, matchingName, hierarchy, representations, diagnostics);
+                    } else if (returnMigration && (original.access & Opcodes.ACC_PRIVATE) == 0) {
+                        diagnostics.add(problem("UNSUPPORTED_RETURN_CONTAINER_USE", originalKey,
+                                "Return container migration requires a private target method"));
+                    }
+                    if (targetNames.size() > 1 && (parameterMigration || returnMigration)) {
                         diagnostics.add(problem("MULTI_TARGET_NOT_IMPLEMENTED", location, "Parameter migration needs one target class"));
                     }
-                    migrations.add(new Migration(originalKey, implementationKey, access, representations));
+                    if (!original.desc.equals(method.desc) || !representations.isEmpty()) {
+                        migrations.add(new Migration(originalKey, implementationKey, access, representations));
+                    }
                 }
                 method.access = preparedAccess;
             }

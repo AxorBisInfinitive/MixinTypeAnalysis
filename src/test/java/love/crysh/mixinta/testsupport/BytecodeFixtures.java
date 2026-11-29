@@ -123,6 +123,10 @@ public final class BytecodeFixtures {
                 if (method.name.startsWith("<")) {
                     continue;
                 }
+                if (ClassFiles.annotation(method.visibleAnnotations, "Lorg/spongepowered/asm/mixin/Shadow;") != null
+                        || ClassFiles.annotation(method.invisibleAnnotations, "Lorg/spongepowered/asm/mixin/Shadow;") != null) {
+                    continue;
+                }
                 for (var instruction : method.instructions) {
                     if (instruction instanceof MethodInsnNode invocation && invocation.owner.equals(mixin.name)) {
                         invocation.owner = owner;

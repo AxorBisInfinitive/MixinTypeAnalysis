@@ -108,6 +108,8 @@ final class RepresentationValidator {
 
     private void validateContainerEffects() {
         for (ContainerEffects.Access access : containerEffects.accesses()) {
+            if (migration.returnContainer() && access.kind() == ContainerEffects.Kind.RETURN
+                    && access.point().method().equals(migration.target())) continue;
             List<StorageId> affected = access.storages().stream().filter(this::isSelectedStorage)
                     .sorted(java.util.Comparator.comparing(storage -> storagePoint(storage).key())).toList();
             if (affected.isEmpty()) {
@@ -187,6 +189,12 @@ final class RepresentationValidator {
                     }
                 } else if (instruction.getOpcode() == Opcodes.LRETURN && input.work.touches(flow.source().top(index), migrated)) {
                     requireEncoder(site);
+                } else if (instruction.getOpcode() >= Opcodes.DUP && instruction.getOpcode() <= Opcodes.SWAP) {
+                    // Stack shuffles preserve the verifier type and source identity.
+                } else if (instruction instanceof MethodInsnNode constructor && constructor.name.equals("<init>")
+                        && constructor.getOpcode() == Opcodes.INVOKESPECIAL
+                        && migratedAllocationReceiver(flow, index, constructor)) {
+                    // Initializing a newly allocated value does not expose or consume its migrated representation.
                 } else if (!(instruction instanceof VarInsnNode)
                         && instruction.getOpcode() != Opcodes.POP
                         && !(instruction instanceof TypeInsnNode cast && cast.getOpcode() == Opcodes.CHECKCAST
@@ -202,6 +210,13 @@ final class RepresentationValidator {
                 }
             }
         }
+    }
+
+    private boolean migratedAllocationReceiver(ContainerFlow flow, int index, MethodInsnNode constructor) {
+        OriginValue receiver = flow.source().receiver(index, constructor);
+        if (receiver == null || receiver.origins().isEmpty()) return false;
+        return receiver.origins().stream().allMatch(origin -> origin.getOpcode() == Opcodes.NEW
+                && origin instanceof TypeInsnNode allocation && allocation.desc.equals(representation.getInternalName()));
     }
 
     private void checkReference(Object constant, AnalysisSite site) {
@@ -225,7 +240,8 @@ final class RepresentationValidator {
         }
         if (receiverPresent && input.work.touches(flow.source().receiver(index, call), migrated)
                 && !nullOnly(flow.source().receiver(index, call))
-                && !(isUnbox(call) && migrated.contains(call))) {
+                && !(isUnbox(call) && migrated.contains(call))
+                && !(call.name.equals("<init>") && migratedAllocationReceiver(flow, index, call))) {
             problemUse("UNSUPPORTED_REFERENCE_USE", site, ConstraintGraph.receiver(site.point()), flow.source().receiver(index, call),
                     "receiver", pathFor(flow.source().receiver(index, call)) + " <- receiver of " + symbol(call));
         }

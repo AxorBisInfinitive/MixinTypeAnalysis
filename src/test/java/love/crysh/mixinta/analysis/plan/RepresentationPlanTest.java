@@ -7,6 +7,7 @@ import love.crysh.mixinta.model.MethodKey;
 import love.crysh.mixinta.model.MigrationEvidence;
 import love.crysh.mixinta.model.ProgramPoint;
 import love.crysh.mixinta.model.PropagationEdge;
+import love.crysh.mixinta.model.SignatureRewrite;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -145,6 +146,7 @@ class RepresentationPlanTest {
         var owner = localOwner();
         var variable = owner.methods.getFirst().localVariables.getFirst();
         variable.index = 7;
+        variable.signature = null;
         var change = new RepresentationPlan.Local(METHOD, 0, BLOCK_POS.getDescriptor(), null, requirement("local", BLOCK_POS));
         var result = RepresentationPlanMerger.merge(List.of(plan(change)), Map.of(owner.name, owner));
 
@@ -179,9 +181,11 @@ class RepresentationPlanTest {
         variable.desc = "Ljava/util/Map;";
         variable.signature = "Ljava/util/Map<Ljava/lang/Long;Ljava/lang/Long;>;";
         var left = plan(new RepresentationPlan.Local(METHOD, 0, variable.desc,
-                "Ljava/util/Map<Lsample/BlockPos;Ljava/lang/Long;>;", requirement("left", BLOCK_POS)));
+                "Ljava/util/Map<Lsample/BlockPos;Ljava/lang/Long;>;", requirement("left", BLOCK_POS)),
+                localRewrite("left", 0, BLOCK_POS));
         var right = plan(new RepresentationPlan.Local(METHOD, 0, variable.desc,
-                "Ljava/util/Map<Ljava/lang/Long;Lsample/OtherPos;>;", requirement("right", BLOCK_POS)));
+                "Ljava/util/Map<Ljava/lang/Long;Lsample/OtherPos;>;", requirement("right", Type.getObjectType("sample/OtherPos"))),
+                localRewrite("right", 1, Type.getObjectType("sample/OtherPos")));
         var original = plan(new RepresentationPlan.Local(METHOD, 0, variable.desc, variable.signature, requirement("original", BLOCK_POS)));
         for (var order : permutations(left, right, original)) {
             var result = RepresentationPlanMerger.merge(order, Map.of(owner.name, owner));
@@ -190,6 +194,40 @@ class RepresentationPlanTest {
             assertEquals("Ljava/util/Map<Lsample/BlockPos;Lsample/OtherPos;>;", local.signature());
             assertEquals(Set.of("left", "right", "original"), local.contributors().stream().map(MigrationEvidence::id).collect(Collectors.toSet()));
         }
+    }
+
+    @Test
+    void rejectsChangedLocalSignatureWithoutStructuredRewrite() {
+        var candidate = new RepresentationPlan.Local(METHOD, 0, "Ljava/util/Queue;",
+                "Ljava/util/Queue<Lsample/BlockPos;>;", "Ljava/util/Queue<Ljava/lang/Long;>;",
+                requirement("unstructured", BLOCK_POS));
+
+        var result = RepresentationPlanMerger.merge(List.of(plan(candidate)),
+                Map.of("sample/Subject", localOwner()));
+
+        assertTrue(result.plan().isEmpty());
+        assertEquals("CONTAINER_SIGNATURE_CONFLICT", result.conflicts().getFirst().code());
+        assertTrue(result.conflicts().getFirst().message().contains("no structured rewrite requirements"));
+    }
+
+    @Test
+    void rejectsChangedMethodSignatureWithoutStructuredRewrite() {
+        MethodKey method = new MethodKey("sample/Subject", "load", "()Ljava/util/Queue;");
+        ClassNode owner = new ClassNode();
+        owner.name = method.owner();
+        owner.methods.add(new MethodNode(Opcodes.ACC_PRIVATE, method.name(), method.descriptor(),
+                "()Ljava/util/Queue<Ljava/lang/Long;>;", null));
+        var candidate = new RepresentationPlan.MethodSignature(method,
+                "()Ljava/util/Queue<Lsample/BlockPos;>;", "()Ljava/util/Queue<Ljava/lang/Long;>;",
+                requirement("unstructured", BLOCK_POS));
+        var plan = new RepresentationPlan(List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
+                List.of(candidate), List.of(), List.of());
+
+        var result = RepresentationPlanMerger.merge(List.of(plan), Map.of(owner.name, owner));
+
+        assertTrue(result.plan().isEmpty());
+        assertEquals("CONTAINER_SIGNATURE_CONFLICT", result.conflicts().getFirst().code());
+        assertTrue(result.conflicts().getFirst().message().contains("no structured rewrite requirements"));
     }
 
     @Test
@@ -355,6 +393,17 @@ class RepresentationPlanTest {
 
     private static RepresentationPlan plan(RepresentationPlan.Local local) {
         return new RepresentationPlan(List.of(), List.of(), List.of(local), List.of(), List.of(), List.of());
+    }
+
+    private static RepresentationPlan plan(RepresentationPlan.Local local, SignatureRewrite rewrite) {
+        return new RepresentationPlan(List.of(), List.of(), List.of(local), List.of(), List.of(), List.of(),
+                List.of(), List.of(), List.of(rewrite));
+    }
+
+    private static SignatureRewrite localRewrite(String id, int argument, Type target) {
+        return new SignatureRewrite(love.crysh.mixinta.model.SignaturePosition.localVariable(METHOD, 0,
+                "java/util/Map", argument, List.of()), Type.getObjectType("java/lang/Long"), target,
+                requirement(id, target));
     }
 
     private static RepresentationPlan plan(RepresentationPlan.Bridge bridge) {

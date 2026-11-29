@@ -1,5 +1,9 @@
 package love.crysh.exp;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -10,8 +14,17 @@ public final class Main {
     }
 
     public static void main(String[] args) {
-        int result = method1(2147483647, 2147483647);
-        LOGGER.info("Result: {}", result);
+        Map<String, Integer> inputs = Map.of(
+                "a", 2147483647,
+                "b", 2147483647,
+                "c", -99954545,
+                "d", -2048748487);
+        List<Integer> results = new ArrayList<>();
+        int v1 = method1(inputs.get("a"), inputs.get("b"));
+        int v2 = method1(inputs.get("c"), inputs.get("d"));
+        results.add(v1);
+        results.add(v2);
+        LOGGER.info("Results: {}", results);
     }
 
     private static int method1(int a, int b) {

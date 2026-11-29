@@ -40,6 +40,55 @@ class TypedOverwriteIT {
             private static love.crysh.exp.BlockPos read(love.crysh.exp.BlockPos value){return java.util.Objects.requireNonNull(value);}
             """;
 
+    @Test
+    void migratesPrivateReturnedContainerThroughFabricMixinAndRuntime() throws Exception {
+        Result result = launch(Map.of(
+                SUBJECT, """
+                        package love.crysh.exp;
+                        public final class Subject {
+                            private static java.util.Queue<Long> load() {
+                                java.util.Queue<Long> values = new java.util.ArrayDeque<>();
+                                values.add(new BlockPos(42).asLong());
+                                return values;
+                            }
+                            private static int lookup(long value) { return (int)value; }
+                            public static int run() { return lookup(load().poll()); }
+                        }
+                        """,
+                "love.crysh.exp.BlockPos", """
+                        package love.crysh.exp;
+                        public record BlockPos(long value) { public long asLong() { return value; } }
+                        """,
+                "love.crysh.exp.Main", """
+                        package love.crysh.exp;
+                        public final class Main {
+                            public static void main(String[] args) {
+                                System.out.println("BUSINESS_EXECUTED");
+                                System.out.println("RESULT=" + Subject.run());
+                            }
+                        }
+                        """),
+                Map.of("SubjectMixin", mixin("SubjectMixin", 1000, """
+                        @love.crysh.mixinta.anno.TypedOverwrite(method="load()Ljava/util/Queue;",
+                            returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                        private static java.util.Queue<love.crysh.exp.BlockPos> load() {
+                            java.util.Queue<love.crysh.exp.BlockPos> values = new java.util.ArrayDeque<>();
+                            values.add(new love.crysh.exp.BlockPos(42));
+                            return values;
+                        }
+                        @love.crysh.mixinta.anno.TypedOverwrite(method="lookup(J)I",
+                            parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0, rules=SubjectMixin.class))
+                        private static int lookup(love.crysh.exp.BlockPos value) { return (int)value.value(); }
+                        @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.READ)
+                        private static love.crysh.exp.BlockPos read(love.crysh.exp.BlockPos value) {
+                            return java.util.Objects.requireNonNull(value);
+                        }
+                        """)), List.of());
+
+        result.success();
+        result.contains("RESULT=42");
+    }
+
     @TempDir
     Path temporary;
 

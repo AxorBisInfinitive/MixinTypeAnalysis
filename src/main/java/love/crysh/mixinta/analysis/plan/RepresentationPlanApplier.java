@@ -246,6 +246,12 @@ public final class RepresentationPlanApplier {
             variable.desc = local.descriptor();
             variable.signature = local.signature();
         }
+        for (var signature : plan.methodSignatures()) {
+            MethodKey key = signature.method();
+            MethodNode method = ClassFiles.findMethod(nodes.get(key.owner()), key.name(), key.descriptor());
+            if (method == null) throw new IllegalStateException("Missing method for generic signature " + key);
+            method.signature = signature.signature();
+        }
     }
 
     private static void encodeBoxed(InsnList code, MethodKey encoder, Type representation) {

@@ -24,6 +24,7 @@ import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
+import org.objectweb.asm.tree.TypeInsnNode;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -76,6 +77,7 @@ final class RepresentationSolver {
         input.containers().failures().forEach(failure -> problems.problem("INVALID_PROPAGATION_INPUT", new AnalysisSite(failure.flow(), -1), failure.message()));
         if (callGraph == null) return result();
         dependencies.addAll(callGraph.dependencies());
+        seedReturnContainers();
         seedTargets();
         int previous;
         do {
@@ -115,12 +117,89 @@ final class RepresentationSolver {
             Migration target = target(site.method(), call, targets, input.inputSymbols, hierarchy);
             if (target == null) continue;
             for (RepresentationMigration declaration : migrations) {
-                if (target.original().equals(declaration.target())) {
+                if (!declaration.returnContainer() && target.original().equals(declaration.target())) {
                     request(site.flow().source().argument(site.index(), call, declaration.parameter()),
                             site.point("parameter=" + declaration.parameter()), DependencyKind.TARGET_ARGUMENT);
                 }
             }
         }
+    }
+
+    private void seedReturnContainers() {
+        for (RepresentationMigration declaration : migrations) {
+            if (!declaration.returnContainer()) continue;
+            ContainerFlow flow = flows.stream().filter(candidate -> candidate.source().key().equals(declaration.target()))
+                    .findFirst().orElse(null);
+            if (flow == null) continue;
+            for (int index = 0; index < flow.source().instructionCount(); index++) {
+                if (!flow.source().reachable(index) || flow.source().instruction(index).getOpcode() != Opcodes.ARETURN) continue;
+                int top = flow.source().stackSize(index) - 1;
+                StorageReferences returned = flow.aliases().stack(index, top);
+                AnalysisSite site = new AnalysisSite(flow, index);
+                if (returned == null) {
+                    problems.problem("UNRESOLVED_RETURN_CONTAINER", site, "Return value has no container reference facts");
+                    continue;
+                }
+                if (!returned.unknownOrigins().isEmpty()) {
+                    problems.problem("UNRESOLVED_RETURN_CONTAINER", site,
+                            "Return value includes unresolved container sources " + returned.unknownOrigins());
+                }
+                if (returned.references().stream().anyMatch(reference -> reference.kind() != ContainerReference.Kind.ROOT)) {
+                    problems.problem("UNSUPPORTED_RETURN_CONTAINER_USE", site,
+                            "Returning a derived container view is not supported");
+                }
+                for (ContainerReference reference : returned.references()) {
+                    String owner = Type.getType(reference.storage().descriptor()).getInternalName();
+                    if (!JdkContainerSummaries.supportsAllocation(owner) || JdkContainerSummaries.mapOwner(owner)) {
+                        problems.problem("UNSUPPORTED_RETURN_CONTAINER_USE", site,
+                                "Return storage is outside the supported sequential container set " + owner);
+                    }
+                }
+                requireStorage(returned, site.point("return"), 0);
+            }
+            for (MethodContainerSummary summary : methodSummaries.values()) {
+                if ((summary.access() & Opcodes.ACC_PRIVATE) != 0 || summary.method().equals(declaration.target())) continue;
+                for (MethodContainerSummary.Returned returned : summary.returns()) {
+                    StorageReferences references = callGraph.resolve(summary.method(), returned.value());
+                    if (!touchesSelectedStorage(references)) continue;
+                    problems.problem("UNSUPPORTED_RETURN_CONTAINER_USE", site(returned.point()),
+                            "Selected container reaches a non-private method return boundary " + summary.method());
+                }
+            }
+            validateNonPrivateContainerParameters();
+        }
+    }
+
+    private void validateNonPrivateContainerParameters() {
+        for (MethodContainerSummary caller : methodSummaries.values()) {
+            for (MethodContainerSummary.Call call : caller.calls()) {
+                if (call.intrinsic() != null) continue;
+                MethodContainerSummary callee = methodSummaries.get(call.target());
+                StorageReferences receiver = call.receiver() == null ? null : callGraph.resolve(caller.method(), call.receiver());
+                if (touchesSelectedStorage(receiver) && hasOpenBoundary(callee)) {
+                    problems.problem("UNSUPPORTED_RETURN_CONTAINER_USE", site(call.point()),
+                            "Selected container reaches an unresolved or non-private receiver boundary " + call.target());
+                }
+                for (int parameter = 0; parameter < call.arguments().size(); parameter++) {
+                    StorageReferences argument = callGraph.resolve(caller.method(), call.arguments().get(parameter));
+                    if (touchesSelectedStorage(argument) && hasOpenBoundary(callee)) {
+                        problems.problem("UNSUPPORTED_RETURN_CONTAINER_USE", site(call.point()),
+                                "Selected container reaches an unresolved or non-private parameter boundary " + call.target()
+                                        + " parameter=" + parameter);
+                    }
+                }
+            }
+        }
+    }
+
+    private static boolean hasOpenBoundary(MethodContainerSummary callee) {
+        return callee == null || (callee.access() & Opcodes.ACC_PRIVATE) == 0;
+    }
+
+    private boolean touchesSelectedStorage(StorageReferences references) {
+        return references != null && references.references().stream().anyMatch(reference ->
+                storages.stream().anyMatch(slot -> slot.storage().equals(reference.storage())
+                        && (reference.channel() < 0 || reference.channel() == slot.channel())));
     }
 
     private void request(OriginValue value, ProgramPoint parent, DependencyKind kind) {
@@ -163,6 +242,8 @@ final class RepresentationSolver {
                     ContainerSummary summary = input.summary(site, call);
                     migrated.add(origin);
                     requireStorage(site.flow().receiverReferences(site.index(), call), site.point(), summary.channel());
+                } else if (alreadyRepresentation(origin)) {
+                    migrated.add(origin);
                 } else {
                     problems.candidateProblem("MISSING_PRODUCER_RULE", site, "Missing source relation " + symbol(call),
                             migration.rules().stream().filter(rule -> rule.kind() == TypeRule.Kind.SOURCE)
@@ -170,9 +251,28 @@ final class RepresentationSolver {
                 }
             } else if (origin.getOpcode() == Opcodes.ACONST_NULL) {
                 migrated.add(origin);
+            } else if (alreadyRepresentation(origin)) {
+                migrated.add(origin);
             } else {
                 problems.problem("MISSING_PRODUCER_RULE", site, "Missing source relation at " + site.describe());
             }
+        }
+    }
+
+    private boolean alreadyRepresentation(AbstractInsnNode producer) {
+        Type produced;
+        if (producer instanceof MethodInsnNode call) {
+            produced = Type.getReturnType(call.desc);
+        } else if (producer instanceof TypeInsnNode allocation && allocation.getOpcode() == Opcodes.NEW) {
+            produced = Type.getObjectType(allocation.desc);
+        } else {
+            return false;
+        }
+        if (produced.getSort() != Type.OBJECT) return false;
+        try {
+            return hierarchy.isAssignable(migration.representation().getInternalName(), produced.getInternalName());
+        } catch (IllegalArgumentException missing) {
+            return false;
         }
     }
 

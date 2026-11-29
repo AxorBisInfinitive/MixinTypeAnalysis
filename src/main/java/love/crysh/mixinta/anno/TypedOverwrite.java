@@ -10,6 +10,7 @@ import java.lang.annotation.Target;
  * 数值 primitive 返回类型可变化，调用点转换回原返回类型。
  * 数值参数按 Java 显式 primitive cast 转换。
  * 引用表示迁移通过 parameters 声明其规则和传播范围。
+ * 返回容器元素表示迁移通过 returns 声明其规则和传播范围。
  * 最终目标方法保留本注解，用于查看原始迁移声明。
  */
 @Target(ElementType.METHOD)
@@ -18,6 +19,8 @@ public @interface TypedOverwrite {
     String method() default "";
 
     ParameterMigration[] parameters() default {};
+
+    ReturnMigration[] returns() default {};
 
     String[] aliases() default {};
 

@@ -25,6 +25,8 @@ final class DiagnosticFormatter {
         List<Diagnostic> ordered = diagnostics.stream().sorted(Comparator
                 .comparing((Diagnostic value) -> String.valueOf(value.target()))
                 .thenComparing(value -> String.valueOf(value.method()))
+                .thenComparing(value -> value.signatureContext() == null || value.signatureContext().position() == null
+                        ? "" : value.signatureContext().position().toString())
                 .thenComparingInt(Diagnostic::instruction)
                 .thenComparing(Diagnostic::failureDetail)
                 .thenComparing(Diagnostic::code)
@@ -45,18 +47,28 @@ final class DiagnosticFormatter {
 
     private static boolean hasContext(Diagnostic diagnostic) {
         return diagnostic.target() != null || diagnostic.requirement() != null || !diagnostic.dependencyPath().isEmpty()
-                || !diagnostic.migrations().isEmpty();
+                || !diagnostic.migrations().isEmpty() || diagnostic.signatureContext() != null;
     }
 
     private static void appendTargets(StringBuilder output, List<Diagnostic> diagnostics, DiagnosticVerbosity verbosity) {
         output.append(System.lineSeparator()).append("Target:").append(System.lineSeparator());
         Set<String> targets = new LinkedHashSet<>();
         for (Diagnostic diagnostic : diagnostics) {
+            if (diagnostic.signatureContext() != null && diagnostic.migrations().isEmpty()) {
+                for (MethodKey target : diagnostic.signatureContext().targetMethods()) {
+                    targets.add(displayTargetMethod(target, verbosity));
+                }
+            }
             for (MigrationRequirement migration : diagnostic.migrations()) {
-                targets.add(displayTargetMethod(migration.target(), verbosity) + System.lineSeparator()
-                        + "parameter " + migration.parameter() + ": "
-                        + displayType(Type.getArgumentTypes(migration.target().descriptor())[migration.parameter()].getDescriptor(), verbosity)
-                        + " -> " + displayType(migration.representation(), verbosity));
+                String requirement;
+                if (migration.parameter() >= 0) {
+                    requirement = "parameter " + migration.parameter() + ": "
+                            + displayType(Type.getArgumentTypes(migration.target().descriptor())[migration.parameter()].getDescriptor(), verbosity)
+                            + " -> " + displayType(migration.representation(), verbosity);
+                } else {
+                    requirement = "return container elements -> " + displayType(migration.representation(), verbosity);
+                }
+                targets.add(displayTargetMethod(migration.target(), verbosity) + System.lineSeparator() + requirement);
             }
             if (diagnostic.target() == null) {
                 continue;
@@ -115,6 +127,42 @@ final class DiagnosticFormatter {
         } else if (!diagnostic.message().isEmpty() && diagnostic.method() != null) {
             output.append("    Message:  ").append(diagnostic.message()).append(System.lineSeparator());
         }
+        SignatureDiagnosticContext signature = diagnostic.signatureContext();
+        if (signature != null) {
+            if (signature.position() != null) {
+                output.append("    Signature: ").append(displaySignaturePosition(signature.position(), verbosity))
+                        .append(System.lineSeparator());
+            }
+            if (signature.signatureSource() != SignatureDiagnosticContext.SignatureSource.UNKNOWN) {
+                output.append("    Signature source: ").append(signature.signatureSource().label()).append(System.lineSeparator());
+            }
+            if (!signature.originalType().isEmpty() || !signature.targetType().isEmpty()) {
+                output.append("    Type: ").append(signature.originalType().isEmpty() ? "?" : displayType(signature.originalType(), verbosity))
+                        .append(" -> ").append(signature.targetType().isEmpty() ? "?" : displayType(signature.targetType(), verbosity))
+                        .append(System.lineSeparator());
+            }
+            if (verbosity == DiagnosticVerbosity.VERBOSE) {
+                for (var requirement : signature.requirements()) {
+                    output.append("    Signature requirement: ")
+                            .append(displaySignaturePosition(requirement.position(), verbosity)).append(" ")
+                            .append(displayType(requirement.originalType().getDescriptor(), verbosity)).append(" -> ")
+                            .append(displayType(requirement.targetType().getDescriptor(), verbosity))
+                            .append(System.lineSeparator());
+                }
+                for (MethodKey implementationMethod : signature.implementationMethods()) {
+                    output.append("    Implementation: ").append(displayMethod(implementationMethod, verbosity))
+                            .append(System.lineSeparator());
+                }
+            }
+            if (verbosity == DiagnosticVerbosity.VERBOSE) {
+                for (String candidate : signature.candidateTypes()) {
+                    output.append("    Signature candidate: ").append(displayType(candidate, verbosity)).append(System.lineSeparator());
+                }
+                if (signature.storageChannel() >= 0) {
+                    output.append("    Storage channel: ").append(signature.storageChannel()).append(System.lineSeparator());
+                }
+            }
+        }
         for (ContainerContext context : diagnostic.containers()) {
             output.append(System.lineSeparator()).append("    Storage:").append(System.lineSeparator())
                     .append("        ").append(displayMethod(context.storage().method(), verbosity))
@@ -168,6 +216,18 @@ final class DiagnosticFormatter {
         }
     }
 
+    private static String displaySignaturePosition(love.crysh.mixinta.model.SignaturePosition position,
+            DiagnosticVerbosity verbosity) {
+        String location = switch (position.kind()) {
+            case METHOD_PARAMETER -> "parameter " + position.index();
+            case METHOD_RETURN -> "return";
+            case LOCAL_VARIABLE -> "local variable entry " + position.index();
+        };
+        return displayMethod(position.method(), verbosity) + " " + location + " container="
+                + position.containerOwner().replace('/', '.') + " argument=" + position.argument()
+                + (position.typePath().isEmpty() ? "" : " typePath=" + position.typePath());
+    }
+
     private static void appendPath(StringBuilder output, List<DependencyStep> path, DiagnosticVerbosity verbosity) {
         for (int index = 0; index < path.size(); index++) {
             DependencyStep step = path.get(index);
@@ -187,7 +247,9 @@ final class DiagnosticFormatter {
         List<ProgramPoint> goals = diagnostic.containers().stream().map(context -> new ProgramPoint(context.storage().method(),
                 context.storage().instruction(), context.storage().symbol(), "channel=" + context.channel())).toList();
         if (!diagnostic.code().equals("CONTAINER_FACT_CONFLICT") && diagnostic.method() != null) {
-            if (diagnostic.code().equals("REPRESENTATION_PLAN_CONFLICT") && diagnostic.instruction() < 0) {
+            if ((diagnostic.code().equals("REPRESENTATION_PLAN_CONFLICT")
+                    || diagnostic.code().equals("CONTAINER_SIGNATURE_CONFLICT")
+                    || diagnostic.code().equals("RETURN_SIGNATURE_CONFLICT")) && diagnostic.instruction() < 0) {
                 goals = requirement.anchors();
             } else {
                 goals = List.of(new ProgramPoint(diagnostic.method(), diagnostic.instruction(), diagnostic.failureSymbol(),

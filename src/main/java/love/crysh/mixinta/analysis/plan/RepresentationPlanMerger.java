@@ -1,13 +1,17 @@
 package love.crysh.mixinta.analysis.plan;
 
+import love.crysh.mixinta.analysis.declaration.GenericContainerSignatures;
 import love.crysh.mixinta.bytecode.ClassFiles;
 import love.crysh.mixinta.model.InstructionLocation;
 import love.crysh.mixinta.model.MethodKey;
 import love.crysh.mixinta.model.MigrationEvidence;
 import love.crysh.mixinta.model.PlanChange;
 import love.crysh.mixinta.model.PropagationEdge;
+import love.crysh.mixinta.model.SignaturePosition;
+import love.crysh.mixinta.model.SignatureRewrite;
 
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.MethodNode;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -15,7 +19,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
-import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import static love.crysh.mixinta.analysis.plan.RepresentationPlan.*;
@@ -33,7 +36,7 @@ public final class RepresentationPlanMerger {
     private record LocalVariableKey(MethodKey method, int entryIndex) { }
 
     public static PlanMergeResult merge(List<RepresentationPlan> plans, Map<String, ClassNode> classes) {
-        List<PlanConflict> conflicts = new ArrayList<>();
+        List<PlanConflict> conflicts = new ArrayList<>(plans.stream().flatMap(plan -> plan.planningConflicts().stream()).toList());
         Map<InstructionLocation, List<Edit>> editGroups = plans.stream().flatMap(plan -> plan.edits().stream())
                 .collect(Collectors.groupingBy(Edit::location, () -> new TreeMap<>(LOCATIONS), Collectors.toList()));
         Map<InstructionLocation, List<Argument>> argumentGroups = plans.stream().flatMap(plan -> plan.arguments().stream())
@@ -43,6 +46,39 @@ public final class RepresentationPlanMerger {
                         () -> new TreeMap<>(LOCALS), Collectors.toList()));
         Map<MethodKey, List<Bridge>> bridgeGroups = plans.stream().flatMap(plan -> plan.bridges().stream())
                 .collect(Collectors.groupingBy(Bridge::method, () -> new TreeMap<>(Comparator.comparing(MethodKey::toString)), Collectors.toList()));
+        Map<MethodKey, List<MethodSignature>> signatureGroups = plans.stream().flatMap(plan -> plan.methodSignatures().stream())
+                .collect(Collectors.groupingBy(MethodSignature::method,
+                        () -> new TreeMap<>(Comparator.comparing(MethodKey::toString)), Collectors.toList()));
+        Comparator<SignaturePosition> signaturePositions = Comparator
+                .comparing((SignaturePosition position) -> position.method().toString())
+                .thenComparing(position -> position.kind().name())
+                .thenComparingInt(SignaturePosition::index)
+                .thenComparing(position -> position.typePath().toString())
+                .thenComparing(SignaturePosition::containerOwner)
+                .thenComparingInt(SignaturePosition::argument);
+        Map<SignaturePosition, List<SignatureRewrite>> rewriteGroups = plans.stream()
+                .flatMap(plan -> plan.signatureRewrites().stream())
+                .collect(Collectors.groupingBy(SignatureRewrite::position, () -> new TreeMap<>(signaturePositions), Collectors.toList()));
+        List<SignatureRewrite> signatureRewrites = new ArrayList<>();
+        for (var entry : rewriteGroups.entrySet()) {
+            List<SignatureRewrite> candidates = entry.getValue();
+            var evidence = MigrationEvidence.merge(candidates.stream().map(SignatureRewrite::contributors).toList());
+            List<String> originals = candidates.stream().map(value -> value.originalType().getDescriptor()).distinct().sorted().toList();
+            List<String> targets = candidates.stream().map(value -> value.targetType().getDescriptor()).distinct().sorted().toList();
+            if (originals.size() != 1 || targets.size() != 1) {
+                String code = entry.getKey().kind() == SignaturePosition.Kind.METHOD_RETURN
+                        ? "RETURN_SIGNATURE_CONFLICT" : "CONTAINER_SIGNATURE_CONFLICT";
+                List<String> types = java.util.stream.Stream.concat(originals.stream(), targets.stream()).distinct().sorted().toList();
+                conflicts.add(new PlanConflict(new InstructionLocation(entry.getKey().method(), -1), code,
+                        "Incompatible signature element requirements at " + entry.getKey(), evidence,
+                        entry.getKey(), types, candidates.stream().flatMap(value -> value.implementationMethods().stream()).distinct().toList(),
+                        candidates));
+            } else {
+                SignatureRewrite first = candidates.getFirst().withContributors(evidence);
+                signatureRewrites.add(new SignatureRewrite(first.position(), first.originalType(), first.targetType(), evidence,
+                        candidates.stream().flatMap(value -> value.implementationMethods().stream()).distinct().toList()));
+            }
+        }
         Map<InstructionLocation, Edit> edits = new TreeMap<>(LOCATIONS);
         for (var entry : editGroups.entrySet()) {
             var candidates = entry.getValue();
@@ -98,15 +134,52 @@ public final class RepresentationPlanMerger {
                 List<String> signatures = candidates.stream().map(Local::signature).distinct()
                         .sorted(Comparator.nullsFirst(Comparator.naturalOrder())).toList();
                 String signature = signatures.getFirst();
-                if (signatures.size() > 1) {
-                    var original = ClassFiles.findMethod(classes.get(first.method().owner()), first.method().name(),
-                            first.method().descriptor()).localVariables.get(first.entryIndex());
-                    signature = mergeSignatures(original.signature, signatures);
+                var method = ClassFiles.findMethod(classes.get(first.method().owner()), first.method().name(),
+                        first.method().descriptor());
+                String inputSignature = method == null || method.localVariables == null
+                        || first.entryIndex() >= method.localVariables.size() ? null
+                                : method.localVariables.get(first.entryIndex()).signature;
+                List<SignatureRewrite> requirements = plans.stream().flatMap(plan -> plan.signatureRewrites().stream())
+                        .filter(rewrite -> rewrite.position().method().equals(first.method())
+                                && rewrite.position().kind() == SignaturePosition.Kind.LOCAL_VARIABLE
+                                && rewrite.position().index() == first.entryIndex()).toList();
+                if (requirements.isEmpty()) {
+                    if (signatures.stream().anyMatch(candidate -> !Objects.equals(inputSignature, candidate))) {
+                        throw new IllegalArgumentException("Local signature candidate has no structured rewrite requirements");
+                    }
+                    signature = inputSignature;
+                } else {
+                    String baseSignature = inputSignature;
+                    if (baseSignature == null) {
+                        List<String> bases = candidates.stream().map(Local::baseSignature).filter(Objects::nonNull).distinct().toList();
+                        if (bases.size() != 1) throw new IllegalArgumentException("Local generic signature base is ambiguous");
+                        baseSignature = bases.getFirst();
+                    }
+                    signature = GenericContainerSignatures.applyTypeRewrites(baseSignature, first.method(),
+                            first.entryIndex(), requirements);
+                    verifyLocalCandidates(baseSignature, signatures, first.method(), first.entryIndex(), requirements);
                 }
-                locals.add(new Local(first.method(), first.entryIndex(), first.descriptor(), signature, evidence));
+                locals.add(new Local(first.method(), first.entryIndex(), first.descriptor(), signature,
+                        first.baseSignature(), evidence));
             } catch (IllegalArgumentException failure) {
-                conflicts.add(new PlanConflict(new InstructionLocation(first.method(), -1),
-                        failure.getMessage() + " local=" + first.entryIndex(), evidence));
+                List<SignatureRewrite> requirements = plans.stream().flatMap(plan -> plan.signatureRewrites().stream())
+                        .filter(rewrite -> rewrite.position().method().equals(first.method())
+                                && rewrite.position().kind() == SignaturePosition.Kind.LOCAL_VARIABLE
+                                && rewrite.position().index() == first.entryIndex()).toList();
+                if (requirements.isEmpty()) {
+                    conflicts.add(new PlanConflict(new InstructionLocation(first.method(), -1), "CONTAINER_SIGNATURE_CONFLICT",
+                            failure.getMessage() + " local=" + first.entryIndex(), evidence));
+                } else {
+                    requirements.stream().collect(Collectors.groupingBy(SignatureRewrite::position,
+                            () -> new TreeMap<>(signaturePositions), Collectors.toList())).forEach((position, positionRequirements) -> {
+                        List<String> types = signatureTypes(positionRequirements);
+                        List<MethodKey> implementations = positionRequirements.stream()
+                                .flatMap(rewrite -> rewrite.implementationMethods().stream()).distinct().toList();
+                        conflicts.add(new PlanConflict(new InstructionLocation(first.method(), -1), "CONTAINER_SIGNATURE_CONFLICT",
+                                failure.getMessage() + " local=" + first.entryIndex(), evidence, position, types,
+                                implementations, positionRequirements));
+                    });
+                }
             }
         }
         List<Bridge> bridges = new ArrayList<>();
@@ -118,6 +191,62 @@ public final class RepresentationPlanMerger {
                 bridges.add(first.withContributors(evidence));
             } else conflicts.add(new PlanConflict(new InstructionLocation(entry.getKey(), -1), "Rule bridge requires different helpers", evidence));
         }
+        List<MethodSignature> methodSignatures = new ArrayList<>();
+        for (var entry : signatureGroups.entrySet()) {
+            List<MethodSignature> candidates = entry.getValue();
+            MethodSignature first = candidates.getFirst();
+            var evidence = MigrationEvidence.merge(candidates.stream().map(MethodSignature::contributors).toList());
+            try {
+                MethodNode original = ClassFiles.findMethod(classes.get(entry.getKey().owner()), entry.getKey().name(), entry.getKey().descriptor());
+                String base = original == null ? null : original.signature;
+                List<SignatureRewrite> requirements = signatureRewrites.stream()
+                        .filter(rewrite -> rewrite.position().method().equals(entry.getKey())
+                                && rewrite.position().kind() != SignaturePosition.Kind.LOCAL_VARIABLE).toList();
+                if (base == null) {
+                    List<String> bases = candidates.stream().map(MethodSignature::baseSignature)
+                            .filter(Objects::nonNull).distinct().toList();
+                    if (bases.size() == 1) base = bases.getFirst();
+                    else if (bases.size() > 1) throw new IllegalArgumentException("Method generic signature base is ambiguous");
+                }
+                List<String> candidateSignatures = candidates.stream().map(MethodSignature::signature).toList();
+                String baseSignature = base;
+                String signature;
+                if (requirements.isEmpty()) {
+                    if (baseSignature == null || candidateSignatures.stream()
+                            .anyMatch(candidate -> !Objects.equals(baseSignature, candidate))) {
+                        throw new IllegalArgumentException("Method signature candidate has no structured rewrite requirements");
+                    }
+                    signature = baseSignature;
+                } else {
+                    signature = GenericContainerSignatures.applyMethodRewrites(baseSignature, entry.getKey(), requirements);
+                    verifyMethodCandidates(baseSignature, candidateSignatures, entry.getKey(), requirements);
+                }
+                methodSignatures.add(new MethodSignature(first.method(), signature, evidence));
+            } catch (IllegalArgumentException failure) {
+                List<SignatureRewrite> requirements = signatureRewrites.stream()
+                        .filter(rewrite -> rewrite.position().method().equals(entry.getKey())
+                                && rewrite.position().kind() != SignaturePosition.Kind.LOCAL_VARIABLE).toList();
+                Map<SignaturePosition, List<SignatureRewrite>> byPosition = requirements.stream()
+                        .collect(Collectors.groupingBy(SignatureRewrite::position, () -> new TreeMap<>(signaturePositions), Collectors.toList()));
+                if (byPosition.isEmpty()) {
+                    conflicts.add(new PlanConflict(new InstructionLocation(entry.getKey(), -1), "CONTAINER_SIGNATURE_CONFLICT",
+                            failure.getMessage(), evidence));
+                    continue;
+                }
+                for (var positionEntry : byPosition.entrySet()) {
+                    SignaturePosition position = positionEntry.getKey();
+                    if (conflicts.stream().anyMatch(conflict -> position.equals(conflict.signaturePosition()))) continue;
+                    List<SignatureRewrite> positionRequirements = positionEntry.getValue();
+                    String code = position.kind() == SignaturePosition.Kind.METHOD_RETURN
+                            ? "RETURN_SIGNATURE_CONFLICT" : "CONTAINER_SIGNATURE_CONFLICT";
+                    List<String> types = signatureTypes(positionRequirements);
+                    List<MethodKey> implementations = positionRequirements.stream()
+                            .flatMap(rewrite -> rewrite.implementationMethods().stream()).distinct().toList();
+                    conflicts.add(new PlanConflict(new InstructionLocation(entry.getKey(), -1), code,
+                            failure.getMessage(), evidence, position, types, implementations, positionRequirements));
+                }
+            }
+        }
         if (!conflicts.isEmpty()) return PlanMergeResult.failure(conflicts.stream()
                 .sorted(Comparator.comparing(PlanConflict::location, LOCATIONS).thenComparing(PlanConflict::message)).toList());
         return PlanMergeResult.success(new RepresentationPlan(List.copyOf(edits.values()), arguments, locals, bridges,
@@ -126,7 +255,49 @@ public final class RepresentationPlanMerger {
                                 .thenComparing(PlanChange::action).thenComparing(PlanChange::migration).thenComparing(PlanChange::rule)).toList(),
                 plans.stream().flatMap(plan -> plan.dependencies().stream()).distinct()
                         .sorted(Comparator.comparing((PropagationEdge edge) -> edge.fromPoint().key())
-                                .thenComparing(edge -> edge.toPoint().key()).thenComparing(edge -> edge.kind().name())).toList()));
+                                .thenComparing(edge -> edge.toPoint().key()).thenComparing(edge -> edge.kind().name())).toList(),
+                methodSignatures, List.of(), signatureRewrites));
+    }
+
+    private static void verifyMethodCandidates(String base, List<String> candidates, MethodKey method,
+            List<SignatureRewrite> requirements) {
+        for (String candidate : candidates) {
+            List<GenericContainerSignatures.ElementChange> changes = GenericContainerSignatures.methodChanges(base, candidate);
+            List<SignatureRewrite> expected = changes.stream().map(change -> {
+                SignaturePosition position = change.parameter() < 0
+                        ? SignaturePosition.methodReturn(method, change.owner(), change.argument(), change.typePath())
+                        : SignaturePosition.methodParameter(method, change.parameter(), change.owner(), change.argument(), change.typePath());
+                return new SignatureRewrite(position, change.original(), change.replacement(), List.of());
+            }).toList();
+            verifyRewriteSubset(expected, requirements);
+        }
+    }
+
+    private static void verifyLocalCandidates(String base, List<String> candidates, MethodKey method, int entryIndex,
+            List<SignatureRewrite> requirements) {
+        for (String candidate : candidates) {
+            List<GenericContainerSignatures.ElementChange> changes = GenericContainerSignatures.typeChanges(base, candidate);
+            List<SignatureRewrite> expected = changes.stream().map(change -> new SignatureRewrite(
+                    SignaturePosition.localVariable(method, entryIndex, change.owner(), change.argument(), change.typePath()),
+                    change.original(), change.replacement(), List.of())).toList();
+            verifyRewriteSubset(expected, requirements);
+        }
+    }
+
+    private static void verifyRewriteSubset(List<SignatureRewrite> expected, List<SignatureRewrite> requirements) {
+        for (SignatureRewrite rewrite : expected) {
+            boolean found = requirements.stream().anyMatch(candidate -> candidate.position().equals(rewrite.position())
+                    && candidate.originalType().equals(rewrite.originalType())
+                    && candidate.targetType().equals(rewrite.targetType()));
+            if (!found) throw new IllegalArgumentException("Signature candidate has no matching structured rewrite at "
+                    + rewrite.position());
+        }
+    }
+
+    private static List<String> signatureTypes(List<SignatureRewrite> requirements) {
+        return requirements.stream().flatMap(rewrite -> java.util.stream.Stream.of(
+                rewrite.originalType().getDescriptor(), rewrite.targetType().getDescriptor()))
+                .distinct().sorted().toList();
     }
 
     private static boolean sameEdit(Edit first, Edit second) {
@@ -147,30 +318,4 @@ public final class RepresentationPlanMerger {
         return edit.query() == null || edit.query().equals(new Encoding(query.representation(), query.encoder()));
     }
 
-    private static String mergeSignatures(String original, List<String> signatures) {
-        List<String> changed = signatures.stream().filter(signature -> !Objects.equals(original, signature)).toList();
-        if (changed.size() == 1) return changed.getFirst();
-        if (original == null || changed.contains(null)) {
-            throw new IllegalArgumentException("Local variable requires incompatible generic signatures");
-        }
-        String[] parts = original.split("Ljava/lang/Long;", -1);
-        String pattern = java.util.Arrays.stream(parts).map(Pattern::quote)
-                .collect(Collectors.joining("(L[^;<>]+;)"));
-        Pattern signaturePattern = Pattern.compile(pattern);
-        var matches = changed.stream().map(signaturePattern::matcher).toList();
-        if (matches.stream().anyMatch(match -> !match.matches())) {
-            throw new IllegalArgumentException("Generic signature changes have incompatible structure");
-        }
-        StringBuilder result = new StringBuilder(parts[0]);
-        for (int index = 1; index < parts.length; index++) {
-            int position = index;
-            var replacements = matches.stream().map(match -> match.group(position))
-                    .filter(value -> !value.equals("Ljava/lang/Long;")).distinct().toList();
-            if (replacements.size() > 1) {
-                throw new IllegalArgumentException("Generic argument requires incompatible representations");
-            }
-            result.append(replacements.isEmpty() ? "Ljava/lang/Long;" : replacements.getFirst()).append(parts[index]);
-        }
-        return result.toString();
-    }
 }

@@ -255,7 +255,7 @@ class TypedBatchBoundaryTest {
         mixin.methods.add(third);
         mixins.put(mixin.name, ClassFiles.write(mixin));
         var conflict = failure(new BytecodeFixtures.Fixture(base.originals(), mixins)).diagnostics().stream()
-                .filter(d -> d.code().equals("REPRESENTATION_PLAN_CONFLICT")).findFirst().orElseThrow();
+                .filter(d -> d.code().equals("CONTAINER_SIGNATURE_CONFLICT")).findFirst().orElseThrow();
         assertEquals(java.util.Set.of("first", "second"), conflict.migrations().stream()
                 .map(requirement -> requirement.target().name()).collect(java.util.stream.Collectors.toSet()));
         assertTrue(conflict.migrations().stream().allMatch(requirement -> !requirement.dependencies().isEmpty()));
@@ -273,7 +273,7 @@ class TypedBatchBoundaryTest {
                 """, "OtherPos", "RulesB", false, Map.of(), "",
                 "public static int observe(java.util.Queue<Long> queue) { return queue.size(); }");
         var failure = failure(fixture);
-        var conflict = failure.diagnostics().stream().filter(d -> d.code().equals("REPRESENTATION_PLAN_CONFLICT"))
+        var conflict = failure.diagnostics().stream().filter(d -> d.code().equals("CONTAINER_SIGNATURE_CONFLICT"))
                 .findFirst().orElseThrow();
         assertEquals(java.util.Set.of("first", "second"), conflict.migrations().stream()
                 .map(requirement -> requirement.target().name()).collect(java.util.stream.Collectors.toSet()));
@@ -401,7 +401,7 @@ class TypedBatchBoundaryTest {
                 value = new BlockPos(3).asLong();
                 return result + second(value);
                 """, "OtherPos", "RulesB", false));
-        var conflict = failure.diagnostics().stream().filter(d -> d.code().equals("REPRESENTATION_PLAN_CONFLICT")).findFirst().orElseThrow();
+        var conflict = failure.diagnostics().stream().filter(d -> d.code().equals("CONTAINER_SIGNATURE_CONFLICT")).findFirst().orElseThrow();
         assertEquals(2, conflict.migrations().size());
     }
 

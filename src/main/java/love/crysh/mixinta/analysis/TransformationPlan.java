@@ -85,6 +85,7 @@ public final class TransformationPlan {
             plan.edits().forEach(value -> modified.add(value.location().method().owner()));
             plan.arguments().forEach(value -> modified.add(value.location().method().owner()));
             plan.locals().forEach(value -> modified.add(value.method().owner()));
+            plan.methodSignatures().forEach(value -> modified.add(value.method().owner()));
             plan.bridges().forEach(value -> modified.add(value.method().owner()));
         }
         return Set.copyOf(modified);

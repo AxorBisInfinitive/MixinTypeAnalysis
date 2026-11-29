@@ -56,7 +56,14 @@ public final class ContainerAnalysis {
             Set<MethodKey> targets, InputSymbols inputSymbols, ClassHierarchy hierarchy,
             java.util.Collection<? extends java.util.Collection<ContainerContract>> contractGroups,
             AnalysisMetrics metrics) {
-        Builder builder = new Builder(classes, targets, inputSymbols, hierarchy.readOnlyQueries(), metrics);
+        return analyzeAll(classes, targets, Set.of(), inputSymbols, hierarchy, contractGroups, metrics);
+    }
+
+    public static Map<Set<ContainerContract>, ContainerAnalysis> analyzeAll(Map<String, ClassNode> classes,
+            Set<MethodKey> targets, Set<MethodKey> includedTargetBodies, InputSymbols inputSymbols, ClassHierarchy hierarchy,
+            java.util.Collection<? extends java.util.Collection<ContainerContract>> contractGroups,
+            AnalysisMetrics metrics) {
+        Builder builder = new Builder(classes, targets, includedTargetBodies, inputSymbols, hierarchy.readOnlyQueries(), metrics);
         Map<Set<ContainerContract>, ContainerAnalysis> completed = new LinkedHashMap<>();
         try {
             contractGroups.stream().map(Set::copyOf).distinct()
@@ -79,14 +86,17 @@ public final class ContainerAnalysis {
     private static final class Builder {
         private final Map<String, ClassNode> classes;
         private final Set<MethodKey> targets;
+        private final Set<MethodKey> includedTargetBodies;
         private final ClassHierarchy hierarchy;
         private final Map<MethodKey, MethodFlow> sources = new LinkedHashMap<>();
         private final AnalysisMetrics metrics;
         private final InputSymbols inputSymbols;
 
-        Builder(Map<String, ClassNode> classes, Set<MethodKey> targets, InputSymbols inputSymbols, ClassHierarchy hierarchy, AnalysisMetrics metrics) {
+        Builder(Map<String, ClassNode> classes, Set<MethodKey> targets, Set<MethodKey> includedTargetBodies,
+                InputSymbols inputSymbols, ClassHierarchy hierarchy, AnalysisMetrics metrics) {
             this.classes = classes;
             this.targets = Set.copyOf(targets);
+            this.includedTargetBodies = Set.copyOf(includedTargetBodies);
             this.hierarchy = hierarchy;
             this.metrics = metrics;
             this.inputSymbols = inputSymbols;
@@ -110,7 +120,7 @@ public final class ContainerAnalysis {
                     for (ClassNode owner : classes.values().stream().sorted(java.util.Comparator.comparing(node -> node.name)).toList()) {
                         for (MethodNode method : owner.methods) {
                             MethodKey key = new MethodKey(owner.name, method.name, method.desc);
-                            if (targets.contains(key) || containers.models(key)) continue;
+                            if ((targets.contains(key) && !includedTargetBodies.contains(key)) || containers.models(key)) continue;
                             if ((method.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) {
                                 summaries.put(key, ContainerMethodAnalyzer.unavailable(key, method.access));
                                 continue;

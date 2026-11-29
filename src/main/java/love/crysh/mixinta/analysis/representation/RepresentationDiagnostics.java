@@ -85,7 +85,9 @@ final class RepresentationDiagnostics {
                 default -> failurePoint.detail().startsWith("operand=") || failurePoint.detail().startsWith("capture=")
                         ? failurePoint.detail() : "";
             };
-            Type originalType = Type.getArgumentTypes(migration.target().descriptor())[migration.parameter()];
+            Type originalType = migration.returnContainer()
+                    ? Type.getReturnType(migration.target().descriptor())
+                    : Type.getArgumentTypes(migration.target().descriptor())[migration.parameter()];
             var requirement = new MigrationEvidence(migration.id(), migration.target(), migration.parameter(),
                     representation.getDescriptor(), relevant, anchors.stream().map(ConstraintGraph.Subject::point).distinct().toList());
             int instruction = issue.site().index();
@@ -102,7 +104,7 @@ final class RepresentationDiagnostics {
     private record Entry(Diagnostic diagnostic, List<MigrationEvidence> contributors, String identity) { }
 
     private record IssueKey(String code, MethodKey method, int instruction, int parameter,
-            String source, String target, String symbol, String detail, String identity) { }
+            String source, String target, String symbol, String detail, String identity, String signatureIdentity) { }
 
     static List<Diagnostic> collect(List<RepresentationDiagnostics> reports, List<BatchConflict> conflicts, ElementFacts facts) {
         List<Diagnostic> diagnostics = new ArrayList<>();
@@ -112,7 +114,8 @@ final class RepresentationDiagnostics {
             for (Entry entry : report.entries()) {
                 Diagnostic diagnostic = entry.diagnostic();
                 var key = new IssueKey(diagnostic.code(), diagnostic.method(), diagnostic.instruction(), diagnostic.parameter(),
-                        diagnostic.sourceType(), diagnostic.targetType(), diagnostic.failureSymbol(), diagnostic.failureDetail(), entry.identity());
+                        diagnostic.sourceType(), diagnostic.targetType(), diagnostic.failureSymbol(), diagnostic.failureDetail(), entry.identity(),
+                        signatureIdentity(diagnostic.signatureContext()));
                 merged.merge(key, entry, RepresentationDiagnostics::merge);
             }
         }
@@ -129,13 +132,49 @@ final class RepresentationDiagnostics {
                 java.util.stream.Stream.concat(first.candidates().stream(), second.candidates().stream()).distinct().toList(),
                 first.target(), first.targetParameter(), first.sourceType(), first.targetType(), first.requirement(), first.dependencyPath(), first.failureSymbol(),
                 java.util.stream.Stream.concat(first.containers().stream(), second.containers().stream()).distinct().toList(), List.of(), first.failureDetail());
+        if (first.signatureContext() != null || second.signatureContext() != null) {
+            var leftContext = first.signatureContext();
+            var rightContext = second.signatureContext();
+            var context = leftContext == null ? rightContext : rightContext == null ? leftContext
+                    : new love.crysh.mixinta.diagnostic.SignatureDiagnosticContext(
+                            java.util.stream.Stream.concat(leftContext.targetMethods().stream(), rightContext.targetMethods().stream()).distinct().toList(),
+                            java.util.stream.Stream.concat(leftContext.implementationMethods().stream(), rightContext.implementationMethods().stream()).distinct().toList(),
+                            java.util.stream.Stream.concat(leftContext.requirements().stream(), rightContext.requirements().stream()).distinct().toList(),
+                            leftContext.unresolvedPosition() == null ? rightContext.unresolvedPosition() : leftContext.unresolvedPosition(),
+                            leftContext.originalType().isEmpty() ? rightContext.originalType() : leftContext.originalType(),
+                            leftContext.targetType().isEmpty() ? rightContext.targetType() : leftContext.targetType(),
+                            java.util.stream.Stream.concat(leftContext.candidateTypes().stream(), rightContext.candidateTypes().stream()).distinct().sorted().toList(),
+                            leftContext.signatureSource() == love.crysh.mixinta.diagnostic.SignatureDiagnosticContext.SignatureSource.UNKNOWN
+                                    ? rightContext.signatureSource() : leftContext.signatureSource(),
+                            leftContext.storageChannel() < 0 ? rightContext.storageChannel() : leftContext.storageChannel());
+            merged = merged.withSignatureContext(context);
+        }
         return new Entry(merged, MigrationEvidence.merge(List.of(left.contributors(), right.contributors())), left.identity());
     }
 
     static List<Diagnostic> planConflicts(List<PlanConflict> conflicts) {
-        return conflicts.stream().map(conflict -> new Diagnostic("REPRESENTATION_PLAN_CONFLICT", conflict.location().method(),
-                conflict.location().instruction(), -1, conflict.message())
-                .withMigrations(MigrationRequirement.fromEvidence(conflict.contributors()))).toList();
+        return conflicts.stream().map(conflict -> {
+            Diagnostic diagnostic = new Diagnostic(conflict.code(), conflict.location().method(), conflict.location().instruction(), -1,
+                    conflict.message()).withMigrations(MigrationRequirement.fromEvidence(conflict.contributors()));
+            if (conflict.signaturePosition() != null || !conflict.signatureRequirements().isEmpty()) {
+                List<MethodKey> targetMethods = conflict.signatureRequirements().stream()
+                        .flatMap(requirement -> requirement.contributors().stream()).map(MigrationEvidence::target).distinct().toList();
+                var source = conflict.signatureRequirements().isEmpty()
+                        ? love.crysh.mixinta.diagnostic.SignatureDiagnosticContext.SignatureSource.MERGED_PLAN
+                        : love.crysh.mixinta.diagnostic.SignatureDiagnosticContext.SignatureSource.MERGED_PLAN;
+                diagnostic = diagnostic.withSignatureContext(new love.crysh.mixinta.diagnostic.SignatureDiagnosticContext(
+                        targetMethods, conflict.implementationMethods(), conflict.signatureRequirements(), conflict.signaturePosition(),
+                        "", "", conflict.candidateTypes(), source, -1));
+            }
+            return diagnostic;
+        }).toList();
+    }
+
+    private static String signatureIdentity(love.crysh.mixinta.diagnostic.SignatureDiagnosticContext context) {
+        if (context == null) return "";
+        return context.signatureSource() + ":" + context.targetMethods() + ":"
+                + context.requirements().stream().map(requirement -> requirement.position().toString()).toList()
+                + ":" + context.unresolvedPosition();
     }
 
     private static Diagnostic conflict(BatchConflict conflict, ElementFacts facts, List<RepresentationDiagnostics> reports) {

@@ -68,7 +68,9 @@ public final class RepresentationBatch {
         List<Session> sessions = declarations.stream().sorted(Comparator.comparing((RepresentationMigration value) -> value.target().toString())
                 .thenComparingInt(RepresentationMigration::parameter).thenComparing(RepresentationMigration::id))
                 .map(value -> new Session(List.of(value))).toList();
-        var containers = ContainerAnalysis.analyzeAll(classes, targets.keySet(), inputSymbols, hierarchy,
+        var includedTargetBodies = declarations.stream().filter(RepresentationMigration::returnContainer)
+                .map(RepresentationMigration::target).collect(java.util.stream.Collectors.toUnmodifiableSet());
+        var containers = ContainerAnalysis.analyzeAll(classes, targets.keySet(), includedTargetBodies, inputSymbols, hierarchy,
                 sessions.stream().map(session -> session.declarations.getFirst().containers()).toList(), metrics);
         ClassHierarchy queries = hierarchy.readOnlyQueries();
         long representationStarted = System.nanoTime();

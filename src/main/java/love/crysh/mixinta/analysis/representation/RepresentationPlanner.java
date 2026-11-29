@@ -1,6 +1,9 @@
 package love.crysh.mixinta.analysis.representation;
 
 import love.crysh.mixinta.analysis.container.ContainerFlow;
+import love.crysh.mixinta.analysis.container.MethodContainerSummary;
+import love.crysh.mixinta.analysis.container.StorageReferences;
+import love.crysh.mixinta.analysis.declaration.GenericContainerSignatures;
 import love.crysh.mixinta.analysis.container.ContainerReference;
 import love.crysh.mixinta.analysis.container.ContainerSummary;
 import love.crysh.mixinta.analysis.container.JdkContainerSummaries;
@@ -11,15 +14,19 @@ import love.crysh.mixinta.analysis.declaration.RepresentationMigration;
 import love.crysh.mixinta.analysis.declaration.RepresentationRule;
 import love.crysh.mixinta.analysis.flow.OriginValue;
 import love.crysh.mixinta.analysis.plan.RepresentationPlan;
+import love.crysh.mixinta.analysis.plan.PlanConflict;
 import love.crysh.mixinta.anno.TypeRule;
 import love.crysh.mixinta.bytecode.ClassFiles;
 import love.crysh.mixinta.bytecode.ClassHierarchy;
 import love.crysh.mixinta.model.MethodKey;
+import love.crysh.mixinta.model.InstructionLocation;
 import love.crysh.mixinta.model.MigrationEvidence;
 import love.crysh.mixinta.model.PlanAction;
 import love.crysh.mixinta.model.PlanChange;
 import love.crysh.mixinta.model.ProgramPoint;
 import love.crysh.mixinta.model.PropagationEdge;
+import love.crysh.mixinta.model.SignaturePosition;
+import love.crysh.mixinta.model.SignatureRewrite;
 
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
@@ -61,6 +68,9 @@ final class RepresentationPlanner {
     private final List<RepresentationPlan.Edit> edits = new ArrayList<>();
     private final List<RepresentationPlan.Argument> arguments = new ArrayList<>();
     private final List<RepresentationPlan.Local> locals = new ArrayList<>();
+    private final List<RepresentationPlan.MethodSignature> methodSignatures = new ArrayList<>();
+    private final List<SignatureRewrite> signatureRewrites = new ArrayList<>();
+    private final List<PlanConflict> planningConflicts = new ArrayList<>();
     private final List<PlanChange> changes = new ArrayList<>();
     private final Map<MethodKey, RepresentationPlan.Bridge> bridges = new LinkedHashMap<>();
 
@@ -87,7 +97,81 @@ final class RepresentationPlanner {
 
     RepresentationPlan plan() {
         flows.forEach(this::plan);
-        return new RepresentationPlan(edits, arguments, locals, List.copyOf(bridges.values()), changes, dependencies);
+        if (migration.returnContainer()) {
+            for (ContainerFlow flow : flows) {
+                MethodContainerSummary summary = input.containers().summaries().get(flow.source().key());
+                if (summary == null) continue;
+                String sourceSignature = flow.source().key().equals(migration.target())
+                        ? migration.originalSignature() : flow.source().method().signature;
+                String signature = flow.source().key().equals(migration.target())
+                        ? migration.implementationSignature() : sourceSignature;
+                if (signature == null || sourceSignature == null) continue;
+                boolean validSignature = true;
+                int parameterSlot = (flow.source().method().access & Opcodes.ACC_STATIC) == 0 ? 1 : 0;
+                int firstInstruction = java.util.stream.IntStream.range(0, flow.source().instructionCount())
+                        .filter(flow.source()::reachable).findFirst().orElse(-1);
+                for (int parameter = 0; parameter < summary.parameters().size(); parameter++) {
+                    boolean selectedParameter = false;
+                    if (firstInstruction >= 0 && parameterSlot < flow.source().localCount(firstInstruction)) {
+                        StorageReferences references = flow.aliases().local(firstInstruction, parameterSlot);
+                        selectedParameter = selectedStorage(references);
+                    }
+                    if (selectedParameter) {
+                        try {
+                            signature = GenericContainerSignatures.replaceParameterElement(signature, parameter,
+                                    Type.getType(summary.parameters().get(parameter).descriptor()).getInternalName(),
+                                    Type.getObjectType("java/lang/Long"), representation);
+                        } catch (IllegalArgumentException failure) {
+                            planningConflicts.add(signatureConflict(flow.source().key(), failure.getMessage(), false));
+                            validSignature = false;
+                            break;
+                        }
+                    }
+                    parameterSlot += Type.getType(summary.parameters().get(parameter).descriptor()).getSize();
+                }
+                boolean selectedReturn = summary.returns().stream().anyMatch(returned ->
+                        selectedStorage(input.containers().callGraph().resolve(flow.source().key(), returned.value())));
+                if (selectedReturn) {
+                    try {
+                        signature = GenericContainerSignatures.replaceReturnedElement(signature,
+                                Type.getReturnType(flow.source().key().descriptor()).getInternalName(),
+                                Type.getObjectType("java/lang/Long"), representation);
+                    } catch (IllegalArgumentException failure) {
+                        planningConflicts.add(signatureConflict(flow.source().key(), failure.getMessage(), true));
+                        validSignature = false;
+                    }
+                }
+                if (validSignature && !signature.equals(flow.source().method().signature)) {
+                    MigrationEvidence evidence = sourceRequirement(List.of(
+                            ConstraintGraph.value(new ProgramPoint(flow.source().key(), -1, "return"))));
+                    methodSignatures.add(new RepresentationPlan.MethodSignature(flow.source().key(), signature,
+                            sourceSignature, evidence));
+                    for (var change : GenericContainerSignatures.methodChanges(sourceSignature, signature)) {
+                        SignaturePosition position = change.parameter() < 0
+                                ? SignaturePosition.methodReturn(flow.source().key(), change.owner(), change.argument(), change.typePath())
+                                : SignaturePosition.methodParameter(flow.source().key(), change.parameter(), change.owner(),
+                                        change.argument(), change.typePath());
+                        signatureRewrites.add(new SignatureRewrite(position, change.original(), change.replacement(), evidence,
+                                migration.implementationMethod()));
+                    }
+                }
+            }
+        }
+        return new RepresentationPlan(edits, arguments, locals, List.copyOf(bridges.values()), changes, dependencies,
+                methodSignatures, planningConflicts, signatureRewrites);
+    }
+
+    private PlanConflict signatureConflict(MethodKey method, String message, boolean returned) {
+        String code = returned ? "RETURN_SIGNATURE_CONFLICT" : "CONTAINER_SIGNATURE_CONFLICT";
+        MigrationEvidence evidence = sourceRequirement(
+                List.of(ConstraintGraph.value(new ProgramPoint(method, -1, "signature"))));
+        return new PlanConflict(new InstructionLocation(method, -1), code, message, List.of(evidence));
+    }
+
+    private boolean selectedStorage(StorageReferences references) {
+        return references != null && references.references().stream().anyMatch(reference ->
+                storages.stream().anyMatch(slot -> slot.storage().equals(reference.storage())
+                        && (reference.channel() < 0 || reference.channel() == slot.channel())));
     }
 
     private RepresentationRule helper(TypeRule.Kind kind, AnalysisSite site) {
@@ -233,7 +317,14 @@ final class RepresentationPlanner {
                             .map(origin -> ConstraintGraph.value(origin.point())).collect(java.util.stream.Collectors.toSet());
                     candidates.computeIfAbsent(new LocalMetadata(representation.getDescriptor(), null), ignored -> new LinkedHashSet<>()).addAll(origins);
                 } else if (variable.signature != null) {
-                    var change = localSignatureChange(variable.signature, flow.aliases().local(index, variable.index));
+                    LocalSignatureChange change;
+                    try {
+                        change = localSignatureChange(variable.signature, flow.aliases().local(index, variable.index));
+                    } catch (IllegalArgumentException failure) {
+                        planningConflicts.add(signatureConflict(flow.source().key(),
+                                "local=" + local + " " + failure.getMessage(), false));
+                        break;
+                    }
                     if (!change.signature().equals(variable.signature)) {
                         candidates.computeIfAbsent(new LocalMetadata(variable.desc, change.signature()), ignored -> new LinkedHashSet<>())
                                 .addAll(change.storages().stream().map(ConstraintGraph::storage).toList());
@@ -241,8 +332,18 @@ final class RepresentationPlanner {
                 }
             }
             for (var entry : candidates.entrySet()) {
-                locals.add(new RepresentationPlan.Local(flow.source().key(), local, entry.getKey().descriptor(), entry.getKey().signature(),
-                        sourceRequirement(entry.getValue())));
+                MigrationEvidence evidence = sourceRequirement(entry.getValue());
+                String updatedSignature = entry.getKey().signature();
+                locals.add(new RepresentationPlan.Local(flow.source().key(), local, entry.getKey().descriptor(), updatedSignature,
+                        variable.signature, evidence));
+                if (updatedSignature != null) {
+                    for (var change : GenericContainerSignatures.typeChanges(variable.signature, updatedSignature)) {
+                        SignaturePosition position = SignaturePosition.localVariable(flow.source().key(), local,
+                                change.owner(), change.argument(), change.typePath());
+                        signatureRewrites.add(new SignatureRewrite(position, change.original(), change.replacement(), evidence,
+                                migration.implementationMethod()));
+                    }
+                }
             }
         }
     }
@@ -285,30 +386,17 @@ final class RepresentationPlanner {
             }
             return new LocalSignatureChange(signature, Set.of());
         }
-        int start = open + 1;
-        int argument = 0;
-        int depth = 0;
         Set<StorageSlot> changed = new LinkedHashSet<>();
-        StringBuilder result = new StringBuilder(signature.substring(0, start));
-        for (int index = start; index < signature.length(); index++) {
-            char symbol = signature.charAt(index);
-            if (symbol == '<') depth++;
-            if (symbol == '>') depth--;
-            if (depth == 0 && (symbol == ';' || symbol == '*')) {
-                String value = signature.substring(start, index + 1);
-                if (arguments.containsKey(argument)) {
-                    if (value.equals("Ljava/lang/Long;") || value.equals("+Ljava/lang/Long;")
-                            || value.equals("-Ljava/lang/Long;")) {
-                        value = value.replace("Ljava/lang/Long;", representation.getDescriptor());
-                        changed.addAll(arguments.get(argument));
-                    }
-                }
-                result.append(value);
-                argument++;
-                start = index + 1;
+        String result = signature;
+        for (var entry : arguments.entrySet().stream().sorted(Map.Entry.comparingByKey()).toList()) {
+            if (GenericContainerSignatures.isTypeVariableArgument(result, owner, entry.getKey(), List.of())) {
+                continue;
             }
+            result = GenericContainerSignatures.replaceTypeArgument(result, owner, entry.getKey(),
+                    Type.getObjectType("java/lang/Long"), representation);
+            changed.addAll(entry.getValue());
         }
-        return new LocalSignatureChange(result.append(signature.substring(start)).toString(), changed);
+        return new LocalSignatureChange(result, changed);
     }
 
     private boolean effectiveValue(AbstractInsnNode instruction) {

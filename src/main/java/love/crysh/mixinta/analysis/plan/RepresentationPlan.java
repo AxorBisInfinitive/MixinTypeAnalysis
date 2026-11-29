@@ -7,6 +7,7 @@ import love.crysh.mixinta.model.MigrationEvidence;
 import love.crysh.mixinta.model.PlanAction;
 import love.crysh.mixinta.model.PlanChange;
 import love.crysh.mixinta.model.PropagationEdge;
+import love.crysh.mixinta.model.SignatureRewrite;
 
 import org.objectweb.asm.Type;
 
@@ -14,7 +15,9 @@ import java.util.List;
 
 /** 保存固定输入的位置和生成参数，每次执行都使用独立节点。 */
 public record RepresentationPlan(List<Edit> edits, List<Argument> arguments, List<Local> locals,
-        List<Bridge> bridges, List<PlanChange> changes, List<PropagationEdge> dependencies) {
+        List<Bridge> bridges, List<PlanChange> changes, List<PropagationEdge> dependencies,
+        List<MethodSignature> methodSignatures, List<PlanConflict> planningConflicts,
+        List<SignatureRewrite> signatureRewrites) {
     public RepresentationPlan {
         edits = List.copyOf(edits);
         arguments = List.copyOf(arguments);
@@ -22,6 +25,26 @@ public record RepresentationPlan(List<Edit> edits, List<Argument> arguments, Lis
         bridges = List.copyOf(bridges);
         changes = List.copyOf(changes);
         dependencies = List.copyOf(dependencies);
+        methodSignatures = List.copyOf(methodSignatures);
+        planningConflicts = List.copyOf(planningConflicts);
+        signatureRewrites = List.copyOf(signatureRewrites);
+    }
+
+    public RepresentationPlan(List<Edit> edits, List<Argument> arguments, List<Local> locals,
+            List<Bridge> bridges, List<PlanChange> changes, List<PropagationEdge> dependencies,
+            List<MethodSignature> methodSignatures, List<PlanConflict> planningConflicts) {
+        this(edits, arguments, locals, bridges, changes, dependencies, methodSignatures, planningConflicts, List.of());
+    }
+
+    public RepresentationPlan(List<Edit> edits, List<Argument> arguments, List<Local> locals,
+            List<Bridge> bridges, List<PlanChange> changes, List<PropagationEdge> dependencies) {
+        this(edits, arguments, locals, bridges, changes, dependencies, List.of(), List.of());
+    }
+
+    public RepresentationPlan(List<Edit> edits, List<Argument> arguments, List<Local> locals,
+            List<Bridge> bridges, List<PlanChange> changes, List<PropagationEdge> dependencies,
+            List<MethodSignature> methodSignatures) {
+        this(edits, arguments, locals, bridges, changes, dependencies, methodSignatures, List.of());
     }
 
     public enum Action {
@@ -96,17 +119,50 @@ public record RepresentationPlan(List<Edit> edits, List<Argument> arguments, Lis
         }
     }
 
-    public record Local(MethodKey method, int entryIndex, String descriptor, String signature,
+    public record Local(MethodKey method, int entryIndex, String descriptor, String signature, String baseSignature,
             List<MigrationEvidence> contributors) {
         public Local {
             contributors = List.copyOf(contributors);
         }
 
         public Local(MethodKey method, int entryIndex, String descriptor, String signature,
-                MigrationEvidence source) {
-            this(method, entryIndex, descriptor, signature, source == null ? List.of() : List.of(source));
+                List<MigrationEvidence> contributors) {
+            this(method, entryIndex, descriptor, signature, null, contributors);
         }
 
+        public Local(MethodKey method, int entryIndex, String descriptor, String signature,
+                MigrationEvidence source) {
+            this(method, entryIndex, descriptor, signature, null, source == null ? List.of() : List.of(source));
+        }
+
+        public Local(MethodKey method, int entryIndex, String descriptor, String signature, String baseSignature,
+                MigrationEvidence source) {
+            this(method, entryIndex, descriptor, signature, baseSignature, source == null ? List.of() : List.of(source));
+        }
+
+    }
+
+    public record MethodSignature(MethodKey method, String signature, String baseSignature,
+            List<MigrationEvidence> contributors) {
+        public MethodSignature {
+            contributors = List.copyOf(contributors);
+        }
+
+        public MethodSignature(MethodKey method, String signature, List<MigrationEvidence> contributors) {
+            this(method, signature, null, contributors);
+        }
+
+        public MethodSignature(MethodKey method, String signature, MigrationEvidence source) {
+            this(method, signature, null, source == null ? List.of() : List.of(source));
+        }
+
+        public MethodSignature(MethodKey method, String signature, String baseSignature, MigrationEvidence source) {
+            this(method, signature, baseSignature, source == null ? List.of() : List.of(source));
+        }
+
+        MethodSignature withContributors(List<MigrationEvidence> contributors) {
+            return new MethodSignature(method, signature, baseSignature, contributors);
+        }
     }
 
     public record Bridge(MethodKey method, MethodKey helper,

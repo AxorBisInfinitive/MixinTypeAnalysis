@@ -5,11 +5,14 @@ import love.crysh.mixinta.analysis.container.ContainerAnalysis;
 import love.crysh.mixinta.analysis.container.StorageId;
 import love.crysh.mixinta.analysis.container.StorageSlot;
 import love.crysh.mixinta.analysis.declaration.RepresentationMigration;
+import love.crysh.mixinta.analysis.plan.PlanConflict;
 import love.crysh.mixinta.bytecode.ClassFiles;
 import love.crysh.mixinta.bytecode.ClassHierarchy;
 import love.crysh.mixinta.model.ElementState;
 import love.crysh.mixinta.model.MethodKey;
+import love.crysh.mixinta.model.InstructionLocation;
 import love.crysh.mixinta.model.MigrationEvidence;
+import love.crysh.mixinta.model.SignaturePosition;
 import love.crysh.mixinta.testsupport.BytecodeFixtures;
 
 import org.junit.jupiter.api.Test;
@@ -82,6 +85,23 @@ class RepresentationDiagnosticsTest {
         assertEquals(read.summary().operation().name(), expected.getFirst().containers().getFirst().operation());
         assertEquals(read.site().index(), expected.getFirst().instruction());
         assertEquals(ConstraintGraph.storage(slot).point(), conflict.point());
+    }
+
+    @Test
+    void keepsSignaturePositionAndMixinImplementationInMergedPlanDiagnostics() {
+        var implementation = new MethodKey("sample/SubjectMixin", "load", "()Ljava/util/Queue;");
+        var position = SignaturePosition.methodReturn(TARGET, "java/util/Queue", 0);
+        var conflict = new PlanConflict(new InstructionLocation(TARGET, -1), "RETURN_SIGNATURE_CONFLICT",
+                "Conflicting returned element types", List.of(DEMAND), position,
+                List.of("Lsample/BlockPos;", "Lsample/OtherPos;"), List.of(implementation));
+
+        var diagnostic = RepresentationDiagnostics.planConflicts(List.of(conflict)).getFirst();
+
+        assertEquals("RETURN_SIGNATURE_CONFLICT", diagnostic.code());
+        assertEquals(position, diagnostic.signatureContext().position());
+        assertEquals(List.of(implementation), diagnostic.signatureContext().implementationMethods());
+        assertEquals(List.of("Lsample/BlockPos;", "Lsample/OtherPos;"), diagnostic.signatureContext().candidateTypes());
+        assertEquals("pos", diagnostic.migrations().getFirst().id());
     }
 
     private RepresentationInput input(Map<String, ClassNode> classes) {

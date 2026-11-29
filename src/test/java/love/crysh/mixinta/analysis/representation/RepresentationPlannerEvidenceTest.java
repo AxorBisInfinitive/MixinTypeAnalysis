@@ -16,6 +16,8 @@ import love.crysh.mixinta.bytecode.ClassHierarchy;
 import love.crysh.mixinta.model.MethodKey;
 import love.crysh.mixinta.model.MigrationEvidence;
 import love.crysh.mixinta.model.ProgramPoint;
+import love.crysh.mixinta.model.SignaturePosition;
+import love.crysh.mixinta.model.SignatureRewrite;
 import love.crysh.mixinta.testsupport.BytecodeFixtures;
 
 import org.junit.jupiter.api.Test;
@@ -104,6 +106,66 @@ class RepresentationPlannerEvidenceTest {
         assertEquals(MigrationEvidence.merge(sample.plans().stream().flatMap(plan -> plan.edits().stream())
                 .filter(edit -> bridge.method().equals(edit.helper())).map(RepresentationPlan.Edit::contributors).toList()), bridge.contributors());
         assertEquals(merged, RepresentationPlanMerger.merge(sample.plans().reversed(), sample.classes()).plan().orElseThrow());
+    }
+
+    @Test
+    void keepsReturnAndParameterSignatureConflictCodesThroughPlanMerging() {
+        MethodKey method = new MethodKey("sample/Subject", "load", "()Ljava/util/Queue;");
+        ClassNode subject = new ClassNode();
+        subject.name = "sample/Subject";
+        subject.methods.add(new org.objectweb.asm.tree.MethodNode(Opcodes.ACC_PRIVATE, "load",
+                "()Ljava/util/Queue;", null, null));
+        subject.methods.add(new org.objectweb.asm.tree.MethodNode(Opcodes.ACC_PRIVATE, "accept",
+                "(Ljava/util/Queue;)V", null, null));
+        Map<String, ClassNode> classes = Map.of("sample/Subject", subject);
+        String firstReturn = "()Ljava/util/Queue<Lsample/BlockPos;>;";
+        String secondReturn = "()Ljava/util/Queue<Lsample/OtherPos;>;";
+        var returnConflict = RepresentationPlanMerger.merge(List.of(
+                signaturePlan(method, firstReturn, "return-first"),
+                signaturePlan(method, secondReturn, "return-second")), classes);
+
+        var returnDiagnostic = RepresentationDiagnostics.planConflicts(returnConflict.conflicts()).getFirst();
+        assertEquals("RETURN_SIGNATURE_CONFLICT", returnDiagnostic.code());
+        assertEquals(SignaturePosition.methodReturn(method, "java/util/Queue", 0),
+                returnDiagnostic.signatureContext().position());
+        assertEquals(Set.of("Ljava/lang/Long; -> Lsample/BlockPos;", "Ljava/lang/Long; -> Lsample/OtherPos;"),
+                returnDiagnostic.signatureContext().requirements().stream().map(value -> value.originalType().getDescriptor()
+                        + " -> " + value.targetType().getDescriptor()).collect(Collectors.toSet()));
+        assertEquals(List.of(new MethodKey("sample/Subject", "lookup", "(J)I")),
+                returnDiagnostic.signatureContext().targetMethods());
+        assertEquals(Set.of("return-first", "return-second"), returnDiagnostic.migrations().stream()
+                .map(value -> value.id()).collect(Collectors.toSet()));
+        var reorderedReturnDiagnostic = RepresentationDiagnostics.planConflicts(RepresentationPlanMerger.merge(List.of(
+                signaturePlan(method, secondReturn, "return-second"), signaturePlan(method, firstReturn, "return-first")), classes)
+                .conflicts()).getFirst();
+        assertEquals(returnDiagnostic.toString(), reorderedReturnDiagnostic.toString());
+
+        MethodKey parameterMethod = new MethodKey("sample/Subject", "accept", "(Ljava/util/Queue;)V");
+        String firstParameter = "(Ljava/util/Queue<Lsample/BlockPos;>;)V";
+        String secondParameter = "(Ljava/util/Queue<Lsample/OtherPos;>;)V";
+        var parameterConflict = RepresentationPlanMerger.merge(List.of(
+                signaturePlan(parameterMethod, firstParameter, "parameter-first"),
+                signaturePlan(parameterMethod, secondParameter, "parameter-second")), classes);
+
+        assertEquals("CONTAINER_SIGNATURE_CONFLICT",
+                RepresentationDiagnostics.planConflicts(parameterConflict.conflicts()).getFirst().code());
+    }
+
+    private static RepresentationPlan signaturePlan(MethodKey method, String signature, String migration) {
+        MigrationEvidence evidence = new MigrationEvidence(migration,
+                new MethodKey("sample/Subject", "lookup", "(J)I"), 0, "Lsample/BlockPos;", List.of());
+        String base = signature.replace("Lsample/BlockPos;", "Ljava/lang/Long;")
+                .replace("Lsample/OtherPos;", "Ljava/lang/Long;");
+        int parameter = method.name().equals("accept") ? 0 : -1;
+        SignaturePosition position = parameter < 0
+                ? SignaturePosition.methodReturn(method, "java/util/Queue", 0)
+                : SignaturePosition.methodParameter(method, parameter, "java/util/Queue", 0);
+        String targetName = migration.equals("return-second") || migration.equals("parameter-second") ? "OtherPos" : "BlockPos";
+        var rewrite = new SignatureRewrite(position, Type.getObjectType("java/lang/Long"),
+                Type.getObjectType("sample/" + targetName), evidence,
+                new MethodKey("sample/SubjectMixin", method.name(), method.descriptor()));
+        return new RepresentationPlan(List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
+                List.of(new RepresentationPlan.MethodSignature(method, signature, base, evidence)), List.of(), List.of(rewrite));
     }
 
     @ParameterizedTest
