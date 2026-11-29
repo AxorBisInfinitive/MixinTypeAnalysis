@@ -353,8 +353,7 @@ class TypedOverwriteAnalyzerTest {
 
     static Stream<Arguments> invalidDeclarations() {
         return Stream.of(
-                Arguments.of(ORIGINAL, "@TypedOverwrite public static double div(int a, int b) { return 0; }", "RETURN_TYPE_NOT_IMPLEMENTED"),
-                Arguments.of(ORIGINAL, "@TypedOverwrite public static double div(double a, double b) { return 0; }", "RETURN_TYPE_NOT_IMPLEMENTED"),
+                Arguments.of(ORIGINAL, "@TypedOverwrite public static String div(int a, int b) { return \"\"; }", "RETURN_TYPE_NOT_IMPLEMENTED"),
                 Arguments.of(ORIGINAL, "@TypedOverwrite public static int div(Integer a, int b) { return 0; }", "PARAMETER_CONVERSION_NOT_IMPLEMENTED"),
                 Arguments.of(ORIGINAL, "@TypedOverwrite public static int div(boolean a, int b) { return 0; }", "PARAMETER_CONVERSION_NOT_IMPLEMENTED"),
                 Arguments.of(ORIGINAL, "@TypedOverwrite public int div(int a, int b) { return 0; }", "STATIC_MISMATCH"),
@@ -379,7 +378,7 @@ class TypedOverwriteAnalyzerTest {
     @Test
     void aggregatesDeclarationErrorsAndKeepsDiagnosticOrderingStable() {
         var fixture = BytecodeFixtures.fixture(ORIGINAL + " public static int other(int a) { return a; }", """
-                @TypedOverwrite public static double div(double a, boolean b) { return 0; }
+                @TypedOverwrite public static String div(double a, boolean b) { return \"\"; }
                 @TypedOverwrite public static int other(Object a) { return 0; }
                 """);
         var failure = assertThrows(TypedOverwriteException.class, fixture::prepare);

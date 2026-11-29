@@ -43,6 +43,66 @@ class TypedOverwriteIT {
     @TempDir
     Path temporary;
 
+    @Test
+    void migratesPrimitiveReturnThroughRuntime() throws Exception {
+        Result result = launch(Map.of(
+                SUBJECT, """
+                        package love.crysh.exp;
+                        public final class Subject {
+                            public static int value() { return 7; }
+                            public static int run() { return value() + 1; }
+                        }
+                        """,
+                "love.crysh.exp.Main", """
+                        package love.crysh.exp;
+                        public final class Main {
+                            public static void main(String[] args) {
+                                System.out.println("BUSINESS_EXECUTED");
+                                System.out.println("RESULT=" + Subject.run());
+                            }
+                        }
+                        """),
+                Map.of("SubjectMixin", mixin("SubjectMixin", 1000, """
+                        @love.crysh.mixinta.anno.TypedOverwrite(method = "value()I")
+                        public static long value() { return 7L; }
+                        """)), List.of());
+
+        result.success();
+        result.contains("RESULT=8");
+    }
+
+    @Test
+    void propagatesWidenedReturnThroughLocalAndLoggerBoxing() throws Exception {
+        Result result = launch(Map.of(
+                SUBJECT, """
+                        package love.crysh.exp;
+                        public final class Subject {
+                            public static int value(int a, int b) { return a + b; }
+                            public static void run() {
+                                int result = value(2147483647, 2147483647);
+                                org.slf4j.LoggerFactory.getLogger("Fixture").info("RESULT={}", result);
+                            }
+                        }
+                        """,
+                "love.crysh.exp.Main", """
+                        package love.crysh.exp;
+                        public final class Main {
+                            public static void main(String[] args) {
+                                System.out.println("BUSINESS_EXECUTED");
+                                Subject.run();
+                            }
+                        }
+                        """),
+                Map.of("SubjectMixin", mixin("SubjectMixin", 1000, """
+                        @love.crysh.mixinta.anno.TypedOverwrite(method = "value(II)I")
+                        public static long value(long a, long b) { return a + b; }
+                        """)), List.of());
+
+        result.success();
+        result.contains("RESULT=4294967294");
+        assertFalse(result.log().contains("RESULT=-2"), result.log());
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"removed", "retained", "static", "private", "method-final", "unchanged", "new-final", "widen-final",
             "inherited", "subclass-primitive", "subclass-representation"})

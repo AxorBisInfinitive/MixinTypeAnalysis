@@ -252,9 +252,12 @@ public final class TypedOverwriteAnalyzer {
 
     private void validateMigration(ClassNode target, MethodNode original, MethodNode implementation,
             MethodKey location, boolean matchingName, ClassHierarchy hierarchy, List<RepresentationMigration> representations, List<Diagnostic> diagnostics) {
-        if (!Type.getReturnType(original.desc).equals(Type.getReturnType(implementation.desc))) {
+        Type originalReturn = Type.getReturnType(original.desc);
+        Type implementationReturn = Type.getReturnType(implementation.desc);
+        if (!originalReturn.equals(implementationReturn)
+                && (!PrimitiveConversions.isNumeric(originalReturn) || !PrimitiveConversions.isNumeric(implementationReturn))) {
             diagnostics.add(problem("RETURN_TYPE_NOT_IMPLEMENTED", location,
-                    Type.getReturnType(original.desc) + " -> " + Type.getReturnType(implementation.desc)));
+                    originalReturn + " -> " + implementationReturn + " requires numeric primitive return types"));
         }
         Type[] originalParameters = Type.getArgumentTypes(original.desc);
         Type[] newParameters = Type.getArgumentTypes(implementation.desc);

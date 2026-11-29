@@ -10,6 +10,7 @@ import love.crysh.mixinta.analysis.declaration.MixinAnnotations;
 import love.crysh.mixinta.analysis.declaration.RepresentationMigration;
 import love.crysh.mixinta.analysis.declaration.RepresentationRuleReader;
 import love.crysh.mixinta.analysis.plan.CallSite;
+import love.crysh.mixinta.analysis.plan.ReturnSite;
 import love.crysh.mixinta.analysis.plan.RepresentationPlan;
 import love.crysh.mixinta.analysis.plan.MethodOverwritePlan;
 import love.crysh.mixinta.analysis.representation.RepresentationBatch;
@@ -212,14 +213,15 @@ public final class PreparedOverwrites {
             batch.plan().ifPresent(representationPlans::add);
         }
         List<CallSite> calls = new ArrayList<>();
+        List<ReturnSite> returns = new ArrayList<>();
         for (ClassNode node : nodes.values()) {
             for (MethodNode method : node.methods) {
                 MethodKey caller = new MethodKey(node.name, method.name, method.desc);
-                PrimitiveCallAnalyzer.analyzeMethod(caller, method, byTarget, inputSymbols, hierarchy, calls, diagnostics);
+                PrimitiveCallAnalyzer.analyzeMethod(caller, method, byTarget, inputSymbols, hierarchy, calls, returns, diagnostics);
             }
         }
         TypedOverwriteException.throwIfErrors(diagnostics);
-        return new TransformationPlan(snapshot, migrations, calls, representationPlans, methodOverwrites, overwrites, resources);
+        return new TransformationPlan(snapshot, migrations, calls, returns, representationPlans, methodOverwrites, overwrites, resources);
     }
 
     private void validateMergedMethods(OverwriteBinding binding, Map<String, ClassNode> nodes,

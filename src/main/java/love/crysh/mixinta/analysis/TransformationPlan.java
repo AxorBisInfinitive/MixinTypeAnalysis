@@ -2,6 +2,7 @@ package love.crysh.mixinta.analysis;
 
 import love.crysh.mixinta.analysis.declaration.Migration;
 import love.crysh.mixinta.analysis.plan.CallSite;
+import love.crysh.mixinta.analysis.plan.ReturnSite;
 import love.crysh.mixinta.analysis.plan.RepresentationPlan;
 import love.crysh.mixinta.analysis.plan.RepresentationPlanApplier;
 import love.crysh.mixinta.analysis.plan.MethodOverwritePlan;
@@ -26,6 +27,7 @@ import org.objectweb.asm.tree.InsnList;
 import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.tree.LocalVariableNode;
 import org.objectweb.asm.tree.VarInsnNode;
 import org.objectweb.asm.tree.analysis.Analyzer;
 import org.objectweb.asm.tree.analysis.AnalyzerException;
@@ -47,6 +49,7 @@ public final class TransformationPlan {
     private final Map<String, byte[]> classes;
     private final List<Migration> migrations;
     private final List<CallSite> calls;
+    private final List<ReturnSite> returns;
     private final List<RepresentationPlan> representationPlans;
     private final ClassByteSource resources;
     private final Set<String> overwriteClasses;
@@ -54,11 +57,13 @@ public final class TransformationPlan {
     private final MethodOverwritePlan methodOverwrites;
 
     TransformationPlan(Map<String, byte[]> classes, List<Migration> migrations, List<CallSite> calls,
+            List<ReturnSite> returns,
             List<RepresentationPlan> representationPlans, MethodOverwritePlan methodOverwrites, Set<String> overwriteClasses,
             ClassByteSource resources) {
         this.classes = ClassFiles.snapshot(classes);
         this.migrations = List.copyOf(migrations);
         this.calls = List.copyOf(calls);
+        this.returns = List.copyOf(returns);
         this.representationPlans = List.copyOf(representationPlans);
         this.resources = resources;
         this.overwriteClasses = Set.copyOf(overwriteClasses);
@@ -75,6 +80,7 @@ public final class TransformationPlan {
         Set<String> modified = new HashSet<>(overwriteClasses);
         migrations.forEach(value -> modified.add(value.original().owner()));
         calls.forEach(value -> modified.add(value.caller().owner()));
+        returns.forEach(value -> modified.add(value.caller().owner()));
         for (RepresentationPlan plan : representationPlans) {
             plan.edits().forEach(value -> modified.add(value.location().method().owner()));
             plan.arguments().forEach(value -> modified.add(value.location().method().owner()));
@@ -115,6 +121,13 @@ public final class TransformationPlan {
             MethodInsnNode invocation = (MethodInsnNode) originalInstructions.get(key)[call.instruction()];
             invocationBindings.put(invocation, new InvocationBinding(key, call.instruction(), invocation.owner));
         }
+        for (ReturnSite result : returns) {
+            MethodKey key = result.caller();
+            MethodNode method = ClassFiles.findMethod(nodes.get(key.owner()), key.name(), key.descriptor());
+            originalInstructions.computeIfAbsent(key, ignored -> method.instructions.toArray());
+            MethodInsnNode invocation = (MethodInsnNode) originalInstructions.get(key)[result.instruction()];
+            invocationBindings.putIfAbsent(invocation, new InvocationBinding(key, result.instruction(), invocation.owner));
+        }
         for (RepresentationPlan plan : representationPlans) {
             for (RepresentationPlan.Edit edit : plan.edits()) {
                 MethodKey key = edit.location().method();
@@ -141,6 +154,16 @@ public final class TransformationPlan {
             AbstractInsnNode[] instructions = originalInstructions.computeIfAbsent(key, ignored -> method.instructions.toArray());
             int temporaryBase = temporaryBases.computeIfAbsent(key, ignored -> method.maxLocals);
             adaptCall(method, (MethodInsnNode) instructions[call.instruction()], call.migration(), temporaryBase);
+        }
+        for (ReturnSite result : returns) {
+            MethodKey key = result.caller();
+            MethodNode method = ClassFiles.findMethod(nodes.get(key.owner()), key.name(), key.descriptor());
+            MethodInsnNode invocation = (MethodInsnNode) originalInstructions.get(key)[result.instruction()];
+            if (result.propagates()) {
+                applyReturnPropagation(method, invocation, result, originalInstructions.get(key));
+            } else {
+                adaptReturn(method, invocation, result.migration());
+            }
         }
         ClassHierarchy hierarchy = new ClassHierarchy(nodes, resources);
         Set<MethodKey> targets = methodOverwrites.replacementMethods();
@@ -229,5 +252,82 @@ public final class TransformationPlan {
         invocation.name = migration.implementation().name();
         invocation.desc = migration.implementation().descriptor();
         method.maxLocals = Math.max(method.maxLocals, nextLocal);
+    }
+
+    private void adaptReturn(MethodNode method, MethodInsnNode invocation, Migration migration) {
+        Type originalReturn = Type.getReturnType(migration.original().descriptor());
+        Type implementationReturn = Type.getReturnType(migration.implementation().descriptor());
+        InsnList conversion = new InsnList();
+        for (int opcode : PrimitiveConversions.opcodes(implementationReturn, originalReturn)) {
+            conversion.add(new InsnNode(opcode));
+        }
+        if (conversion.size() != 0) {
+            method.instructions.insert(invocation, conversion);
+        }
+    }
+
+    private void applyReturnPropagation(MethodNode method, MethodInsnNode invocation, ReturnSite result,
+            AbstractInsnNode[] originalInstructions) {
+        Type originalReturn = Type.getReturnType(result.migration().original().descriptor());
+        Type implementationReturn = Type.getReturnType(result.migration().implementation().descriptor());
+        int temporary = -1;
+        if (!result.stores().isEmpty()) {
+            temporary = method.maxLocals;
+            method.maxLocals += implementationReturn.getSize();
+            InsnList capture = new InsnList();
+            capture.add(new InsnNode(implementationReturn.getSize() == 2 ? Opcodes.DUP2 : Opcodes.DUP));
+            capture.add(new VarInsnNode(implementationReturn.getOpcode(Opcodes.ISTORE), temporary));
+            method.instructions.insert(invocation, capture);
+            for (int index : result.stores()) {
+                AbstractInsnNode store = originalInstructions[index];
+                method.instructions.set(store, new InsnNode(implementationReturn.getSize() == 2 ? Opcodes.POP2 : Opcodes.POP));
+            }
+            for (int index : result.loads()) {
+                VarInsnNode load = (VarInsnNode) originalInstructions[index];
+                method.instructions.set(load, new VarInsnNode(implementationReturn.getOpcode(Opcodes.ILOAD), temporary));
+            }
+            updateLocalVariables(method, originalInstructions, result, originalReturn, implementationReturn, temporary);
+        }
+        String wrapper = wrapper(implementationReturn);
+        String descriptor = "(" + implementationReturn.getDescriptor() + ")L" + wrapper + ";";
+        for (int index : result.boxingCalls()) {
+            MethodInsnNode boxing = (MethodInsnNode) originalInstructions[index];
+            boxing.owner = wrapper;
+            boxing.desc = descriptor;
+        }
+    }
+
+    private void updateLocalVariables(MethodNode method, AbstractInsnNode[] instructions, ReturnSite result,
+            Type originalReturn, Type implementationReturn, int temporary) {
+        if (method.localVariables == null || result.stores().isEmpty()) return;
+        Map<AbstractInsnNode, Integer> indices = new java.util.IdentityHashMap<>();
+        for (int index = 0; index < instructions.length; index++) indices.put(instructions[index], index);
+        Set<Integer> sourceSlots = new HashSet<>();
+        for (int index : result.stores()) sourceSlots.add(((VarInsnNode) instructions[index]).var);
+        List<Integer> accesses = new ArrayList<>(result.stores());
+        accesses.addAll(result.loads());
+        for (LocalVariableNode variable : method.localVariables) {
+            if (!sourceSlots.contains(variable.index)) continue;
+            int start = indices.getOrDefault(variable.start, -1);
+            int end = indices.getOrDefault(variable.end, -1);
+            boolean containsSource = accesses.stream().anyMatch(index -> start <= index && index < end);
+            if (!containsSource) continue;
+            variable.index = temporary;
+            variable.desc = implementationReturn.getDescriptor();
+            variable.signature = null;
+        }
+    }
+
+    private static String wrapper(Type primitive) {
+        return switch (primitive.getSort()) {
+            case Type.BYTE -> "java/lang/Byte";
+            case Type.SHORT -> "java/lang/Short";
+            case Type.CHAR -> "java/lang/Character";
+            case Type.INT -> "java/lang/Integer";
+            case Type.LONG -> "java/lang/Long";
+            case Type.FLOAT -> "java/lang/Float";
+            case Type.DOUBLE -> "java/lang/Double";
+            default -> throw new IllegalArgumentException("Unsupported primitive wrapper " + primitive);
+        };
     }
 }
