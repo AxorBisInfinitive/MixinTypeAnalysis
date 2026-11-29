@@ -22,10 +22,5 @@ public final class TestMod implements ModInitializer {
             throw new AssertionError("MixinTA stress scenario mismatch: primary=" + primary
                     + ", secondary=" + secondary + ", combined=" + combined);
         }
-
-        LOG.info("MIXINTA_STRESS_SCENARIO=PASS");
-        LOG.info("PRIMARY={}", primary);
-        LOG.info("SECONDARY={}", secondary);
-        LOG.info("COMBINED={}", combined);
     }
 }

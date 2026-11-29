@@ -3,13 +3,17 @@ package love.crysh.exp.fabric;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.loader.impl.game.GameProvider;
+import net.fabricmc.loader.impl.game.minecraft.Log4jLogHandler;
 import net.fabricmc.loader.impl.game.patch.GameTransformer;
 import net.fabricmc.loader.impl.launch.FabricLauncher;
 import net.fabricmc.loader.impl.util.Arguments;
+import net.fabricmc.loader.impl.util.log.Log;
+import net.fabricmc.loader.impl.util.log.LogHandler;
 import net.fabricmc.loader.impl.util.UrlConversionException;
 import net.fabricmc.loader.impl.util.UrlUtil;
 
 import java.io.IOException;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
@@ -108,6 +112,14 @@ public final class ExpFabricProvider implements GameProvider {
         }
         try {
             Files.createDirectories(runDirectory.resolve("mods"));
+            Path runtimeDirectory = Path.of(System.getProperty("exp.fabric.runtimeDir", "../exp/target/runtime"))
+                    .toAbsolutePath().normalize();
+            Path loggingConfiguration = runtimeDirectory.resolve("log4j2.xml");
+            if (!Files.isRegularFile(loggingConfiguration)) {
+                throw new IllegalStateException("Exp 日志配置不存在: " + loggingConfiguration);
+            }
+            System.getProperties().putIfAbsent("log4j2.configurationFile", loggingConfiguration.toUri().toString());
+            Log.configureBuiltin(true, false);
             return true;
         } catch (java.io.IOException failure) {
             throw new RuntimeException("无法创建 Exp 运行目录", failure);
@@ -119,7 +131,24 @@ public final class ExpFabricProvider implements GameProvider {
         gameVersion = System.getProperty("exp.fabric.version", DEFAULT_GAME_VERSION);
         // Keep Fabric and Mixin API types shared with the parent loader.
         launcher.setValidParentClassPath(launcher.getClassPath());
+        installLogHandler(launcher);
         transformer.locateEntrypoints(launcher, List.of(gameJar));
+    }
+
+    private static void installLogHandler(FabricLauncher launcher) {
+        System.setProperty("log4j2.formatMsgNoLookups", "true");
+        Thread thread = Thread.currentThread();
+        ClassLoader previousContextLoader = thread.getContextClassLoader();
+        try {
+            thread.setContextClassLoader(launcher.getTargetClassLoader());
+            Class<?> handlerClass = launcher.loadIntoTarget(Log4jLogHandler.class.getName());
+            Constructor<?> constructor = handlerClass.getConstructor();
+            Log.init((LogHandler) constructor.newInstance());
+        } catch (ReflectiveOperationException failure) {
+            throw new RuntimeException("无法初始化 Fabric Log4j 日志处理器", failure);
+        } finally {
+            thread.setContextClassLoader(previousContextLoader);
+        }
     }
 
     @Override

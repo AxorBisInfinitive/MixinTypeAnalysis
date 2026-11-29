@@ -14,8 +14,6 @@
         <fabric-loader.version>0.20.1</fabric-loader.version>
         <mixin.version>0.17.5+mixin.0.8.7</mixin.version>
         <asm.version>9.10.1</asm.version>
-        <slf4j.version>1.7.36</slf4j.version>
-        <log4j.version>2.26.1</log4j.version>
     </properties>
 
     <repositories>
@@ -26,21 +24,6 @@
     </repositories>
 
     <dependencies>
-        <dependency>
-            <groupId>org.slf4j</groupId>
-            <artifactId>slf4j-api</artifactId>
-            <version>${slf4j.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>org.apache.logging.log4j</groupId>
-            <artifactId>log4j-slf4j-impl</artifactId>
-            <version>${log4j.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>org.apache.logging.log4j</groupId>
-            <artifactId>log4j-core</artifactId>
-            <version>${log4j.version}</version>
-        </dependency>
         <dependency>
             <groupId>net.fabricmc</groupId>
             <artifactId>fabric-loader</artifactId>

@@ -1,6 +1,11 @@
 package love.crysh.exp;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 public final class Main {
+    private static final Logger LOG = LoggerFactory.getLogger("exp");
+
     private Main() {
     }
 
@@ -9,9 +14,9 @@ public final class Main {
         long secondary = Scenario.run(false, 5);
         long combined = Scenario.runAll();
 
-        System.out.println("PRIMARY=" + primary);
-        System.out.println("SECONDARY=" + secondary);
-        System.out.println("COMBINED=" + combined);
+        LOG.info("PRIMARY={}", primary);
+        LOG.info("SECONDARY={}", secondary);
+        LOG.info("COMBINED={}", combined);
     }
 
     public record BlockPos(long packed) {

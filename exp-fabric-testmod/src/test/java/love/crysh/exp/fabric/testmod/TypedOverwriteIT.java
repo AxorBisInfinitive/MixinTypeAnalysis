@@ -2352,6 +2352,7 @@ class TypedOverwriteIT {
                 strings(mixins.keySet().stream().toList())).getBytes(StandardCharsets.UTF_8));
         jar(mods.resolve("fixture.jar"), modEntries);
         Path bridge = PROJECT.getParent().resolve("exp-fabric/target");
+        Path testRuntime = PROJECT.resolve("target/test-runtime");
         assertTrue(Files.isRegularFile(bridge.resolve("exp-fabric-0.1.0-Snapshot.jar")), "Build exp-fabric before verify");
         List<String> command = new ArrayList<>();
         String executable = System.getProperty("os.name").startsWith("Windows") ? "java.exe" : "java";
@@ -2359,11 +2360,21 @@ class TypedOverwriteIT {
         command.add("-Djava.awt.headless=true");
         command.add("-Dstdout.encoding=UTF-8");
         command.add("-Dstderr.encoding=UTF-8");
+        command.add("-Dexp.fabric.runtimeDir=" + testRuntime);
+        command.add("-Dlog4j2.configurationFile=" + testRuntime.resolve("log4j2.xml").toUri());
         command.addAll(vmOptions);
         command.add("-Dexp.fabric.jar=" + appJar);
         command.add("-Dexp.fabric.runDir=" + run);
         command.add("-cp");
-        command.add(bridge.resolve("exp-fabric-0.1.0-Snapshot.jar") + File.pathSeparator + bridge.resolve("lib") + "/*");
+        String bridgeLibraries;
+        try (var paths = Files.list(bridge.resolve("lib"))) {
+            bridgeLibraries = paths.filter(path -> path.getFileName().toString().endsWith(".jar"))
+                    .filter(path -> !path.getFileName().toString().matches("(slf4j-api|log4j-api|log4j-core|log4j-slf4j-impl)-.*"))
+                    .map(Path::toString)
+                    .collect(Collectors.joining(File.pathSeparator));
+        }
+        command.add(bridge.resolve("exp-fabric-0.1.0-Snapshot.jar") + File.pathSeparator + bridgeLibraries
+                + File.pathSeparator + testRuntime.resolve("lib") + "/*");
         command.add("love.crysh.exp.fabric.Launcher");
         Path log = temporary.resolve("child.log");
         Process process = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile()).start();

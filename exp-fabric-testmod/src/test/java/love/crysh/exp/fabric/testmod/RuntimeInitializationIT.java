@@ -1243,9 +1243,12 @@ class RuntimeInitializationIT {
         jar(mods.resolve("fixture.jar"), modEntries);
         Path bridge = PROJECT.getParent().resolve("exp-fabric/target");
         Path bridgeJar = bridge.resolve("exp-fabric-0.1.0-Snapshot.jar");
+        Path testRuntime = PROJECT.resolve("target/test-runtime");
         String executable = System.getProperty("os.name").startsWith("Windows") ? "java.exe" : "java";
         List<String> command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", executable).toString(),
-                "-Djava.awt.headless=true", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8"));
+                "-Djava.awt.headless=true", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8",
+                "-Dexp.fabric.runtimeDir=" + testRuntime,
+                "-Dlog4j2.configurationFile=" + testRuntime.resolve("log4j2.xml").toUri()));
         command.addAll(options);
         if (preparationRoot != null) command.add("-Dprobe.extraRoot=" + preparationRoot);
         if (firstRoot != null) {
@@ -1258,7 +1261,15 @@ class RuntimeInitializationIT {
         command.add("-Dexp.fabric.jar=" + appJar);
         command.add("-Dexp.fabric.runDir=" + run);
         command.add("-cp");
-        command.add(bridgeJar + File.pathSeparator + bridge.resolve("lib") + "/*"
+        String bridgeLibraries;
+        try (var paths = Files.list(bridge.resolve("lib"))) {
+            bridgeLibraries = paths.filter(path -> path.getFileName().toString().endsWith(".jar"))
+                    .filter(path -> !path.getFileName().toString().matches("(slf4j-api|log4j-api|log4j-core|log4j-slf4j-impl)-.*"))
+                    .map(Path::toString)
+                    .collect(Collectors.joining(File.pathSeparator));
+        }
+        command.add(bridgeJar + File.pathSeparator + bridgeLibraries
+                + File.pathSeparator + testRuntime.resolve("lib") + "/*"
                 + (bootstrapClasses == null ? "" : File.pathSeparator + bootstrapClasses));
         command.add(bootstrapClasses == null ? "love.crysh.exp.fabric.Launcher" : "fixture.bootstrap.ClientLauncher");
         Path log = root.resolve("child.log");
