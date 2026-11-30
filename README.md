@@ -1,61 +1,104 @@
 # Mixin Type Analysis
 
-Mixin Type Analysis（MixinTA）是一个 Fabric 模组，在 Mixin 应用后分析并改写 class 字节码。它让 `@TypedOverwrite` 的实现方法可以改变目标方法的参数表示，并把可证明兼容的变化传播到已发现的调用点和容器存储。
+Mixin Type Analysis（MixinTA）是一个 Fabric 模组，在 Mixin 应用后分析并改写 class 字节码。
 
-| 项目 | 值 |
-| --- | --- |
-| Mod ID | `mixinta` |
-| Maven 坐标 | `love.crysh:mixin-type-analysis:0.1.0-Snapshot` |
-| Java | JDK 25 |
-| Fabric Loader | 0.20.1 |
-| Mixin | 0.8.7 |
-| 许可证 | MIT |
+| Key           | Value                                           |
+| ------------- | ----------------------------------------------- |
+| Mod ID        | `mixinta`                                       |
+| Maven 坐标    | `love.crysh:mixin-type-analysis:0.1.0-Snapshot` |
+| Java          | JDK 25                                          |
+| Fabric Loader | 0.20.1                                          |
+| Mixin         | 0.8.7                                           |
+| 许可证        | MIT                                             |
 
 ## 适用场景
 
 MixinTA 面向需要对现有方法实现和调用方进行一致表示迁移的模组开发。它读取普通 Mixin 配置中的声明，在 Mixin 应用后构建固定输入，分析方法数据流、已知调用关系和容器元素，再生成并验证完整转换计划。
 
-当前支持两类主要用法：
+当前支持以下主要用法。
 
 - 数值 primitive 参数类型迁移，例如让 `@TypedOverwrite` 实现使用 `double` 替换目标方法的 `int` 参数，并转换已知调用点。
 - 数值 primitive 返回类型迁移，例如让替换实现返回 `long` 而目标方法返回 `int`，已分析的局部值和标准装箱可继续使用新类型，其余调用点转换回原返回类型。
-- 引用表示迁移，例如将 `long` 参数及其局部变量、队列或集合中的已知传播路径转换为 `BlockPos`。
-- 与原描述符一致的覆盖也由 MixinTA 分析和发布，避免同一模组混用两套 overwrite 路径。
+- 引用表示迁移，例如将 `long` 参数或返回值转换为 `BlockPos`，并将变化传播到局部变量、容器元素和已知调用点。
+- 与原描述符一致的 `@TypedOverwrite` 也由 MixinTA 分析和发布。
 
-分析以正确性为先。遇到未知来源、缺少规则、冲突或无法证明安全的用法时，MixinTA 汇总诊断并拒绝发布部分结果。
+遇到未知来源、缺少规则、冲突或无法证明安全的用法时，MixinTA 汇总诊断并拒绝发布部分结果。
 
 ## 引用表示示例
 
-目标类拥有 `lookup(long)`，调用方将 `BlockPos` 编码为 `long` 后经队列传递：
+向量相加示例将 `add(long, long)` 的两个参数和返回值都迁移为 `BlockPos(int x, int y, int z)`，输入经 `Map` 读取，结果写入 `List` 后再格式化输出。
+
+### 原始 Main
+
+`BlockPos.asLong()` 将 X、Z 各编码为 26 位，将 Y 编码为 12 位。原始 `add` 解码两个输入，逐坐标相加，再编码返回。
 
 ```java
-static int lookup(long packed) {
-    return (int) (packed ^ (packed >>> 32));
-}
 
-static int process(BlockPos position) {
-    Queue<Long> queue = new ArrayDeque<>();
-    queue.add(position.asLong());
-    long next = queue.remove();
-    return lookup(next);
+public final class Main {
+
+    public static void main(String[] args) {
+        Map<String, Long> inputs = new HashMap<>();
+        inputs.put("a", new BlockPos(33554431, 2047, -33554432).asLong());
+        inputs.put("b", new BlockPos(1, 1, -1).asLong());
+        inputs.put("c", new BlockPos(553434453, 12550821, 25101648).asLong());
+        inputs.put("d", new BlockPos(114514, -5201314, 1119).asLong());
+
+        List<Long> results = new ArrayList<>();
+        long first = add(inputs.get("a"), inputs.get("b"));
+        long second = add(inputs.get("c"), inputs.get("d"));
+        results.add(first);
+        results.add(second);
+        LOGGER.info("Results: {}, {}", format(results.get(0)), format(results.get(1)));
+    }
+
+    private static long add(long a, long b) {
+        BlockPos left = BlockPos.of(a);
+        BlockPos right = BlockPos.of(b);
+        return new BlockPos(
+                left.x() + right.x(),
+                left.y() + right.y(),
+                left.z() + right.z()).asLong();
+    }
+
+    private static String format(long packed) {
+        return BlockPos.of(packed).toString();
+    }
 }
 ```
 
-Mixin 声明新的参数类型，并提供来源、读取和旧表示编码规则：
+### MainMixin 声明
+
+`add` 通过两项 `@ParameterMigration` 和一项 `@ReturnMigration` 声明输入、输出的表示迁移。`format` 的参数也改为 `BlockPos`，使得结果不再截断。
 
 ```java
-@Mixin(value = Util.class, remap = false)
-public class UtilMixin {
+@Mixin(value = Main.class, remap = false)
+public class MainMixin {
+
     @TypedOverwrite(
-            method = "lookup(J)I",
-            parameters = @ParameterMigration(parameter = 0, rules = UtilMixin.class))
-    public static int lookup(BlockPos value) {
-        long packed = value.packed();
-        return (int) (packed ^ (packed >>> 32));
+            method = "add(JJ)J",
+            parameters = {
+                    @ParameterMigration(parameter = 0, rules = MainMixin.class),
+                    @ParameterMigration(parameter = 1, rules = MainMixin.class)
+            },
+            returns = @ReturnMigration(rules = MainMixin.class)
+    )
+    private static BlockPos add(BlockPos a, BlockPos b) {
+        return new BlockPos(
+                a.x() + b.x(),
+                a.y() + b.y(),
+                a.z() + b.z()
+        );
     }
 
-    @TypeRule(value = TypeRule.Kind.SOURCE,
-            method = "example/Main$BlockPos.asLong()J")
+    @TypedOverwrite(
+            method = "format(J)Ljava/lang/String;",
+            parameters = @ParameterMigration(parameter = 0, rules = MainMixin.class)
+    )
+    private static String format(BlockPos value) {
+        return value.toString();
+    }
+
+    @TypeRule(value = TypeRule.Kind.SOURCE, method = "love.crysh.exp.Main$BlockPos.asLong()J")
     private static BlockPos keep(BlockPos value) {
         return value;
     }
@@ -64,41 +107,63 @@ public class UtilMixin {
     private static BlockPos read(BlockPos value) {
         return Objects.requireNonNull(value);
     }
-
-    @TypeRule(TypeRule.Kind.ENCODE)
-    private static long encode(BlockPos value) {
-        return value.packed();
-    }
 }
 ```
 
-转换后的类型关系相当于：
+`SOURCE` 规则将原来的 `asLong()` 调用替换为 `keep(BlockPos)`，保留输入对象。`READ` 规则将容器读取后的 `Long.longValue()` 替换为 `read(BlockPos)`，保留原拆箱操作对 null 的检查。返回迁移继续把 `add` 的结果传播到局部变量和 `List` 元素。
+
+### 转换后的等价源码
+
+`Map` 的 value 和 `List` 的元素类型随传播更新。
 
 ```java
-static int lookup(BlockPos value) { ... }
+public static void main(String[] args) {
+    Map<String, BlockPos> inputs = new HashMap<>();
+    inputs.put("a", new BlockPos(33554431, 2047, -33554432));
+    inputs.put("b", new BlockPos(1, 1, -1));
+    inputs.put("c", new BlockPos(553434453, 12550821, 25101648));
+    inputs.put("d", new BlockPos(114514, -5201314, 1119));
 
-static int process(BlockPos position) {
-    Queue<BlockPos> queue = new ArrayDeque<>();
-    queue.add(position);
-    BlockPos next = Objects.requireNonNull(queue.remove());
-    return lookup(next);
+    List<BlockPos> results = new ArrayList<>();
+    BlockPos first = add(Objects.requireNonNull(inputs.get("a")), Objects.requireNonNull(inputs.get("b")));
+    BlockPos second = add(Objects.requireNonNull(inputs.get("c")), Objects.requireNonNull(inputs.get("d")));
+    results.add(first);
+    results.add(second);
+    LOGGER.info("Results: {}, {}",
+            format(Objects.requireNonNull(results.get(0))),
+            format(Objects.requireNonNull(results.get(1))));
+}
+
+private static BlockPos add(BlockPos a, BlockPos b) {
+    return new BlockPos(a.x() + b.x(), a.y() + b.y(), a.z() + b.z());
+}
+
+private static String format(BlockPos value) {
+    return value.toString();
 }
 ```
 
-这只是便于理解的 Java 形态。实际结果由 MixinTA 直接改写字节码，注解仍保留在最终目标方法上，便于通过导出 class 检查声明来源。
+三组数据的实际运行结果如下。
+
+| 输入                                                         | 普通 Exp                       | MixinTA 注入后                   |
+| ------------------------------------------------------------ | ------------------------------ | -------------------------------- |
+| `(33554431, 2047, -33554432) + (1, 1, -1)`                   | `(-33554432, -2048, 33554431)` | `(33554432, 2048, -33554433)`    |
+| `(-10, 20, 30) + (3, -5, -7)`                                | `(-7, 15, 23)`                 | `(-7, 15, 23)`                   |
+| `(553434453, 12550821, 25101648) + (114514, -5201314, 1119)` | `(16678055, 1283, 25102767)`   | `(553548967, 7349507, 25102767)` |
 
 ## 声明注解
 
 注解位于 `love.crysh.mixinta.anno` 包。
 
-| 注解 | 作用 |
-| --- | --- |
-| `@TypedOverwrite` | 指定原方法名和 JVM 描述符，以及替换实现 |
-| `@ParameterMigration` | 为某个参数指定表示规则类 |
-| `@TypeRule` | 声明 `SOURCE`、`READ` 或 `ENCODE` 规则 |
-| `@ContainerRule` | 描述自定义容器的分配、读写、清空或视图行为 |
+| 注解                  | 作用                                       |
+| --------------------- | ------------------------------------------ |
+| `@TypedOverwrite`     | 指定原方法名和 JVM 描述符，以及替换实现    |
+| `@ParameterMigration` | 为某个参数指定表示规则类                   |
+| `@ReturnMigration`    | 为普通返回值或返回容器元素指定表示规则类   |
+| `@TypeRule`           | 声明 `SOURCE`、`READ` 或 `ENCODE` 规则     |
+| `@ContainerRule`      | 描述自定义容器的分配、读写、清空或视图行为 |
 
-`method` 使用原方法的完整 JVM 描述符，例如 `lookup(J)I`。引用表示迁移要求参数数量和返回类型符合当前支持范围。容器规则是对容器实际行为的契约，规则结构会被检查，行为正确性由规则作者负责。
+`method` 使用原方法名和完整 JVM 描述符，例如 `add(JJ)J`。参数迁移通过 `parameters` 声明，普通返回值和返回容器元素迁移通过 `returns` 声明。普通引用返回值迁移目前支持 `long -> object`，参数数量及其他类型变化需符合当前支持范围。容器规则是对容器实际行为的契约，规则结构会被检查，行为正确性由规则作者负责。
 
 ## Fabric 接入
 
@@ -107,7 +172,7 @@ static int process(BlockPos position) {
 ```json
 {
   "depends": { "mixinta": "*" },
-  "mixins": ["example.mixins.json"]
+  "mixins": ["exp-fabric-testmod.mixins.json"]
 }
 ```
 
@@ -116,25 +181,19 @@ Mixin 配置沿用标准格式：
 ```json
 {
   "required": true,
-  "package": "example.mixin",
+  "package": "love.crysh.exp.fabric.testmod.mixin",
   "compatibilityLevel": "JAVA_25",
-  "mixins": ["UtilMixin"]
+  "mixins": ["MainMixin"]
 }
 ```
 
-MixinTA 从 Mixin 的实际准备与生效绑定中发现声明和目标。运行时处理顺序为 `Fabric 前置处理 -> Mixin -> MixinTA -> 类定义`。分析输入来自启动时可枚举的 Knot class 来源和实际登记的生成类，整个批次通过分析和输出校验后再发布。
-
-MixinTA 需要在目标类定义前完成准备，并依赖 JVM 动态附加 Agent。当前运行时面向单个 Knot ClassLoader 的启动来源。已定义类、运行时新增且未登记的生成类、字段或数组传播、反射、未知容器行为及开放派发等情况可能无法分析，具体由诊断指出。接口 default 方法冲突、目标身份复用等部分场景也有明确的当前支持边界。
-
 ## 调试与诊断
 
-分析失败时抛出 `TypedOverwriteException`，按声明和约束汇总错误。设置以下 JVM 参数可请求更详细的传播证据：
+分析失败时抛出 `TypedOverwriteException`，按声明和约束汇总错误。
 
-```text
--Dmixinta.diagnostics=verbose
-```
+设置 `-Dmixinta.diagnostics=verbose` 参数可请求更详细的传播证据。
 
-设置 `-Dmixinta.debug.export=true` 可导出 MixinTA 处理后的 class 到进程工作目录下的 `.mixinta.out/class/`。可用 `javap -c -p` 检查最终字节码。Exp 示例的参数传递方式见 [exp-fabric](exp-fabric/README.md)。
+设置 `-Dmixinta.debug.export=true` 可导出 MixinTA 处理后的 class 到进程工作目录下的 `.mixinta.out/class/`。
 
 ## 构建与验证
 
@@ -144,19 +203,13 @@ MixinTA 需要在目标类定义前完成准备，并依赖 JVM 动态附加 Age
 mvn test
 ```
 
-完整 Fabric 集成测试会启动多个独立 JVM 并动态编译夹具，通常只需在涉及 Agent、类加载生命周期或整体注入链路时运行。构建依赖并启动示例的步骤见三个子工程 README。集成测试选择和耗时说明见 [exp-fabric-testmod](exp-fabric-testmod/README.md)。
+构建依赖并启动示例的步骤见三个子工程 README。
 
 ## 工程布局
 
-| 路径 | 职责 |
-| --- | --- |
-| `src/` | MixinTA 模组和核心分析实现 |
-| `exp/` | 不依赖 Fabric 的业务与表示传播样例 |
-| `exp-fabric/` | 启动 Exp 的 Fabric Loader 桥接工程 |
-| `exp-fabric-testmod/` | MixinTA 示例模组与 Fabric 集成测试 |
-
-各工程使用独立 Maven POM。核心 API、运行时接入和支持边界以本 README 为准，实验工程的专属命令分别在对应 README 中说明。
-
-## 许可证
-
-本项目使用 MIT License，作者标识为 `AxorBisInfinitive`。
+| 路径                  | 职责                               |
+| --------------------- | ---------------------------------- |
+| `src/`                | MixinTA 模组                       |
+| `exp/`                | 正常业务样例                       |
+| `exp-fabric/`         | 启动 Exp 的 Fabric Loader 桥接工程 |
+| `exp-fabric-testmod/` | MixinTA 测试模组与 Fabric 集成测试 |
