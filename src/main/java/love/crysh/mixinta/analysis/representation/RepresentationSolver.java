@@ -19,6 +19,7 @@ import love.crysh.mixinta.model.DependencyKind;
 import love.crysh.mixinta.model.MethodKey;
 import love.crysh.mixinta.model.ProgramPoint;
 import love.crysh.mixinta.model.PropagationEdge;
+import love.crysh.mixinta.model.UsePosition;
 
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
@@ -55,6 +56,7 @@ final class RepresentationSolver {
     private RepresentationInput input;
     private final ArrayDeque<AbstractInsnNode> pending = new ArrayDeque<>();
     private final Set<AbstractInsnNode> requested = new HashSet<>();
+    private final Set<AbstractInsnNode> visitedConsumers = new HashSet<>();
     private final ConstraintGraph graph = new ConstraintGraph();
     private final Set<PropagationEdge> dependencies = new LinkedHashSet<>();
     private final Map<RuleUse, RepresentationRule> rules = new LinkedHashMap<>();
@@ -79,13 +81,27 @@ final class RepresentationSolver {
         dependencies.addAll(callGraph.dependencies());
         seedReturnContainers();
         seedTargets();
+        seedReturnValues();
         int previous;
         do {
             previous = requested.size() + storages.size();
             solveDemands();
+            propagateValues();
             propagateStorage();
             unifyLocalMerges();
         } while (!pending.isEmpty() || previous != requested.size() + storages.size());
+        if (migration.returnValue()) {
+            validateNonPrivateContainerParameters();
+            for (MethodContainerSummary summary : methodSummaries.values()) {
+                if ((summary.access() & Opcodes.ACC_PRIVATE) != 0) continue;
+                for (MethodContainerSummary.Returned returned : summary.returns()) {
+                    if (touchesSelectedStorage(callGraph.resolve(summary.method(), returned.value()))) {
+                        problems.problem("UNSUPPORTED_RETURN_CONTAINER_USE", site(returned.point()),
+                                "Selected storage reaches a non-private return boundary " + summary.method());
+                    }
+                }
+            }
+        }
         return result();
     }
 
@@ -117,9 +133,43 @@ final class RepresentationSolver {
             Migration target = target(site.method(), call, targets, input.inputSymbols, hierarchy);
             if (target == null) continue;
             for (RepresentationMigration declaration : migrations) {
-                if (!declaration.returnContainer() && target.original().equals(declaration.target())) {
+                if (declaration.parameterMigration() && target.original().equals(declaration.target())) {
                     request(site.flow().source().argument(site.index(), call, declaration.parameter()),
                             site.point("parameter=" + declaration.parameter()), DependencyKind.TARGET_ARGUMENT);
+                }
+            }
+        }
+    }
+
+    private void seedReturnValues() {
+        if (!migration.returnValue()) return;
+        for (var candidate : input.targetCalls()) {
+            Migration target = target(candidate.site().method(), candidate.call(), targets, input.inputSymbols, hierarchy);
+            if (target != null && target.original().equals(migration.target())) {
+                request(OriginValue.of(Type.getReturnType(candidate.call().desc).getSize(), candidate.call()),
+                        candidate.site().point("return value"), DependencyKind.TARGET_RETURN);
+            }
+        }
+    }
+
+    private void propagateValues() {
+        for (AbstractInsnNode origin : List.copyOf(migrated)) {
+            if (origin.getOpcode() == Opcodes.ACONST_NULL) continue;
+            if (!visitedConsumers.add(origin)) continue;
+            for (var use : input.consumers(origin)) {
+                AnalysisSite site = use.site();
+                if (use.value().origins().size() > 1) {
+                    request(use.value(), ConstraintGraph.use(site.point(), use.position()), DependencyKind.STACK_MERGE);
+                }
+                if (!(site.flow().source().instruction(site.index()) instanceof MethodInsnNode call)) continue;
+                if (isBox(call) && use.position().kind() == UsePosition.Kind.ARGUMENT) {
+                    request(OriginValue.of(1, call), site.point(), DependencyKind.BOXING);
+                }
+                ContainerSummary summary = input.summary(site, call);
+                if (summary != null && summary.writesElement()
+                        && use.position().kind() == UsePosition.Kind.ARGUMENT
+                        && use.position().index() == summary.elementParameter()) {
+                    requireStorage(site.flow().receiverReferences(site.index(), call), site.point(), summary.channel());
                 }
             }
         }
@@ -224,7 +274,25 @@ final class RepresentationSolver {
             if (origin instanceof MethodInsnNode call) {
                 List<RepresentationRule> candidates = migration.rules().stream()
                         .filter(rule -> rule.kind() == TypeRule.Kind.SOURCE && is(call, rule.source())).toList();
-                if (!candidates.isEmpty()) {
+                Migration target = target(site.method(), call, targets, input.inputSymbols, hierarchy);
+                RepresentationMigration returned = target == null ? null : target.representations().stream()
+                        .filter(RepresentationMigration::returnValue).findFirst().orElse(null);
+                if (returned != null) {
+                    if (!returned.representation().equals(migration.representation())) {
+                        problems.problem("RETURN_REPRESENTATION_CONFLICT", site,
+                                "Declared return " + returned.representation() + " cannot provide " + migration.representation());
+                    } else if (!candidates.isEmpty()) {
+                        problems.problem("RETURN_SOURCE_RULE_CONFLICT", site, "SOURCE overlaps a declared return producer " + target.original());
+                    } else {
+                        migrated.add(origin);
+                    }
+                } else if (!candidates.isEmpty() && target != null) {
+                    String code = Type.getReturnType(target.original().descriptor())
+                            .equals(Type.getReturnType(target.implementation().descriptor()))
+                            ? "SOURCE_TARGET_RULE_CONFLICT" : "RETURN_SOURCE_RULE_CONFLICT";
+                    problems.problem(code, site, "SOURCE replacement overlaps a migrating target " + target.original()
+                            + " -> " + target.implementation());
+                } else if (!candidates.isEmpty()) {
                     migrated.add(origin);
                     if (candidates.size() == 1) {
                         rules.put(new RuleUse(location(site), TypeRule.Kind.SOURCE, -1), candidates.getFirst());
@@ -265,6 +333,11 @@ final class RepresentationSolver {
             produced = Type.getReturnType(call.desc);
         } else if (producer instanceof TypeInsnNode allocation && allocation.getOpcode() == Opcodes.NEW) {
             produced = Type.getObjectType(allocation.desc);
+        } else if (sites.get(producer).index() < 0) {
+            AnalysisSite site = sites.get(producer);
+            int parameter = formalParameter(site);
+            if (parameter < 0) return false;
+            produced = Type.getArgumentTypes(site.method().descriptor())[parameter];
         } else {
             return false;
         }

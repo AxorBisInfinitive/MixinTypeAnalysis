@@ -2,18 +2,18 @@ package love.crysh.mixinta.analysis;
 
 import love.crysh.mixinta.analysis.declaration.Migration;
 import love.crysh.mixinta.analysis.plan.CallSite;
-import love.crysh.mixinta.analysis.plan.ReturnSite;
+import love.crysh.mixinta.analysis.plan.MethodOverwritePlan;
 import love.crysh.mixinta.analysis.plan.RepresentationPlan;
 import love.crysh.mixinta.analysis.plan.RepresentationPlanApplier;
-import love.crysh.mixinta.analysis.plan.MethodOverwritePlan;
+import love.crysh.mixinta.analysis.plan.ReturnSite;
+import love.crysh.mixinta.bytecode.BytecodeVerifier;
 import love.crysh.mixinta.bytecode.ClassByteSource;
 import love.crysh.mixinta.bytecode.ClassFiles;
 import love.crysh.mixinta.bytecode.ClassHierarchy;
-import love.crysh.mixinta.bytecode.PrimitiveConversions;
-import love.crysh.mixinta.bytecode.MethodReferences;
 import love.crysh.mixinta.bytecode.InputSymbols;
 import love.crysh.mixinta.bytecode.MethodLinkage;
-import love.crysh.mixinta.bytecode.BytecodeVerifier;
+import love.crysh.mixinta.bytecode.MethodReferences;
+import love.crysh.mixinta.bytecode.PrimitiveConversions;
 import love.crysh.mixinta.diagnostic.Diagnostic;
 import love.crysh.mixinta.diagnostic.TypedOverwriteException;
 import love.crysh.mixinta.model.MethodKey;
@@ -25,9 +25,9 @@ import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.InsnList;
 import org.objectweb.asm.tree.InsnNode;
+import org.objectweb.asm.tree.LocalVariableNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
-import org.objectweb.asm.tree.LocalVariableNode;
 import org.objectweb.asm.tree.VarInsnNode;
 import org.objectweb.asm.tree.analysis.Analyzer;
 import org.objectweb.asm.tree.analysis.AnalyzerException;
@@ -87,6 +87,7 @@ public final class TransformationPlan {
             plan.locals().forEach(value -> modified.add(value.method().owner()));
             plan.methodSignatures().forEach(value -> modified.add(value.method().owner()));
             plan.bridges().forEach(value -> modified.add(value.method().owner()));
+            plan.stackEdits().forEach(value -> modified.add(value.location().method().owner()));
         }
         return Set.copyOf(modified);
     }
@@ -130,10 +131,19 @@ public final class TransformationPlan {
             invocationBindings.putIfAbsent(invocation, new InvocationBinding(key, result.instruction(), invocation.owner));
         }
         for (RepresentationPlan plan : representationPlans) {
+            for (RepresentationPlan.StackEdit edit : plan.stackEdits()) {
+                MethodKey key = edit.location().method();
+                MethodNode method = ClassFiles.findMethod(nodes.get(key.owner()), key.name(), key.descriptor());
+                representationInstructions.putIfAbsent(key, method.instructions.toArray());
+            }
             for (RepresentationPlan.Edit edit : plan.edits()) {
                 MethodKey key = edit.location().method();
                 MethodNode method = ClassFiles.findMethod(nodes.get(key.owner()), key.name(), key.descriptor());
                 representationInstructions.putIfAbsent(key, method.instructions.toArray());
+                if (edit.action() == RepresentationPlan.Action.MIGRATE_INVOCATION) {
+                    MethodInsnNode invocation = (MethodInsnNode) representationInstructions.get(key)[edit.location().instruction()];
+                    invocationBindings.putIfAbsent(invocation, new InvocationBinding(key, edit.location().instruction(), invocation.owner));
+                }
             }
             for (RepresentationPlan.Argument argument : plan.arguments()) {
                 MethodKey key = argument.location().method();

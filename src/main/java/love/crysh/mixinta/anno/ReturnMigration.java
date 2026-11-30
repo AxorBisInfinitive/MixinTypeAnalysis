@@ -4,7 +4,7 @@ import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 
-/** 声明返回容器元素表示的迁移规则。 */
+/** 声明普通返回值或返回容器元素的表示迁移规则。 */
 @Target({})
 @Retention(RetentionPolicy.RUNTIME)
 public @interface ReturnMigration {

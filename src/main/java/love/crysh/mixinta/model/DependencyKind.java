@@ -16,7 +16,9 @@ public enum DependencyKind {
     CONTAINER_VIEW,
     UNBOXING,
     TARGET_ARGUMENT,
+    TARGET_RETURN,
     LOCAL_MERGE,
+    STACK_MERGE,
     OTHER;
 
     static DependencyKind fromReason(String reason) {

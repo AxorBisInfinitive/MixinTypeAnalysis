@@ -2,6 +2,8 @@ package love.crysh.mixinta.model;
 
 /** 转换动作的稳定外部代码。 */
 public enum PlanAction {
+    ENCODE_OPERANDS("encode-operands"),
+    REWRITE_STACK("rewrite-stack"),
     LOAD_REFERENCE("load-reference"),
     STORE_REFERENCE("store-reference"),
     CAST_REFERENCE("cast-reference"),

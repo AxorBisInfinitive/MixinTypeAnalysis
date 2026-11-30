@@ -4,6 +4,7 @@ import love.crysh.mixinta.analysis.container.StorageSlot;
 import love.crysh.mixinta.analysis.declaration.RepresentationMigration;
 import love.crysh.mixinta.model.ElementState;
 import love.crysh.mixinta.model.InstructionLocation;
+import love.crysh.mixinta.model.MigrationDemand;
 import love.crysh.mixinta.model.MigrationEvidence;
 
 import org.objectweb.asm.Type;
@@ -68,8 +69,8 @@ final class ElementFacts {
 
     static MigrationEvidence requirement(RepresentationMigration declaration, RepresentationFacts analysis,
             java.util.Collection<ConstraintGraph.Subject> subjects) {
-        return new MigrationEvidence(declaration.id(), declaration.target(), declaration.parameter(),
-                declaration.representation().getDescriptor(), analysis.graph().evidence(subjects),
+        return new MigrationEvidence(new MigrationDemand(declaration.id(), declaration.target(), declaration.parameter(),
+                declaration.representation().getDescriptor(), declaration.kind()), analysis.graph().evidence(subjects),
                 subjects.stream().map(ConstraintGraph.Subject::point).distinct().toList());
     }
 

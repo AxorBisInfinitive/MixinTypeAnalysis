@@ -2,10 +2,10 @@ package love.crysh.mixinta.analysis;
 
 import love.crysh.mixinta.analysis.declaration.Migration;
 import love.crysh.mixinta.analysis.flow.MethodFlow;
-import love.crysh.mixinta.bytecode.InputSymbols;
 import love.crysh.mixinta.analysis.plan.CallSite;
 import love.crysh.mixinta.analysis.plan.ReturnSite;
 import love.crysh.mixinta.bytecode.ClassHierarchy;
+import love.crysh.mixinta.bytecode.InputSymbols;
 import love.crysh.mixinta.bytecode.MethodReferences;
 import love.crysh.mixinta.bytecode.PrimitiveConversions;
 import love.crysh.mixinta.diagnostic.Diagnostic;
@@ -27,8 +27,8 @@ import org.objectweb.asm.tree.analysis.Frame;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.List;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -49,10 +49,12 @@ final class PrimitiveCallAnalyzer {
                 if (migration != null) {
                     Type originalReturn = Type.getReturnType(migration.original().descriptor());
                     Type implementationReturn = Type.getReturnType(migration.implementation().descriptor());
-                    if (!originalReturn.equals(implementationReturn)) {
+                    if (!originalReturn.equals(implementationReturn)
+                            && PrimitiveConversions.isNumeric(originalReturn) && PrimitiveConversions.isNumeric(implementationReturn)) {
                         changedReturns.add(new ReturnSite(caller, index, migration, List.of(), List.of(), List.of()));
                     }
-                    if (migration.representations().isEmpty()) {
+                    if (migration.representations().isEmpty()
+                            || migration.representations().stream().allMatch(love.crysh.mixinta.analysis.declaration.RepresentationMigration::returnValue)) {
                         methodCalls.add(new CallSite(caller, index, migration));
                     }
                 }

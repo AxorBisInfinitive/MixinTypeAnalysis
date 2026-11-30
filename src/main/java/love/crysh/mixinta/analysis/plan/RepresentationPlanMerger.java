@@ -10,11 +10,15 @@ import love.crysh.mixinta.model.PropagationEdge;
 import love.crysh.mixinta.model.SignaturePosition;
 import love.crysh.mixinta.model.SignatureRewrite;
 
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -116,7 +120,11 @@ public final class RepresentationPlanMerger {
             var evidence = MigrationEvidence.merge(java.util.stream.Stream.concat(replacements.stream().map(Edit::contributors),
                     candidates.stream().map(Argument::contributors)).toList());
             Edit edit = edits.get(entry.getKey());
-            if (parameters.size() == 1 && normalized.size() == 1 && canFuse(edit, normalized.getFirst())) {
+            if (edit != null && edit.action() == Action.MIGRATE_INVOCATION
+                    && normalized.stream().allMatch(argument -> argument.implementation().equals(edit.helper()))) {
+                edits.remove(entry.getKey());
+                arguments.addAll(normalized);
+            } else if (parameters.size() == 1 && normalized.size() == 1 && canFuse(edit, normalized.getFirst())) {
                 Argument query = normalized.getFirst();
                 edits.put(entry.getKey(), new Edit(edit.location(), edit.action(), edit.helper(), edit.representation(), edit.binding(),
                         edit.parameter(), new Encoding(query.representation(), query.encoder()), evidence));
@@ -247,6 +255,13 @@ public final class RepresentationPlanMerger {
                 }
             }
         }
+        List<StackEdit> stackEdits = mergeStacks(plans, conflicts);
+        for (StackEdit edit : stackEdits) {
+            if (edits.containsKey(edit.location()) || argumentGroups.containsKey(edit.location())) {
+                conflicts.add(new PlanConflict(edit.location(), "Stack adaptation overlaps instruction replacement", edit.contributors()));
+            }
+        }
+        validateLocalCapacity(stackEdits, arguments, edits.values(), classes, conflicts);
         if (!conflicts.isEmpty()) return PlanMergeResult.failure(conflicts.stream()
                 .sorted(Comparator.comparing(PlanConflict::location, LOCATIONS).thenComparing(PlanConflict::message)).toList());
         return PlanMergeResult.success(new RepresentationPlan(List.copyOf(edits.values()), arguments, locals, bridges,
@@ -256,7 +271,81 @@ public final class RepresentationPlanMerger {
                 plans.stream().flatMap(plan -> plan.dependencies().stream()).distinct()
                         .sorted(Comparator.comparing((PropagationEdge edge) -> edge.fromPoint().key())
                                 .thenComparing(edge -> edge.toPoint().key()).thenComparing(edge -> edge.kind().name())).toList(),
-                methodSignatures, List.of(), signatureRewrites));
+                methodSignatures, List.of(), signatureRewrites, stackEdits));
+    }
+
+    private static void validateLocalCapacity(List<StackEdit> stackEdits, List<Argument> arguments,
+            java.util.Collection<Edit> edits, Map<String, ClassNode> classes, List<PlanConflict> conflicts) {
+        temporaryLocals(stackEdits, arguments, edits, classes).forEach((key, count) -> {
+            if (!classes.containsKey(key.owner())) return;
+            var method = ClassFiles.findMethod(classes.get(key.owner()), key.name(), key.descriptor());
+            if (method != null && (long) method.maxLocals + count > 65535) {
+                conflicts.add(new PlanConflict(new InstructionLocation(key, -1), "LOCAL_VARIABLE_LIMIT",
+                        "Representation adaptation exceeds max_locals", List.of()));
+            }
+        });
+    }
+
+    /** 与执行器按相同分配方式计算新增槽位，供完整计划核对所有转换的容量。 */
+    public static Map<MethodKey, Integer> temporaryLocals(RepresentationPlan plan, Map<String, ClassNode> classes) {
+        return Map.copyOf(temporaryLocals(plan.stackEdits(), plan.arguments(), plan.edits(), classes));
+    }
+
+    private static Map<MethodKey, Integer> temporaryLocals(List<StackEdit> stackEdits, List<Argument> arguments,
+            java.util.Collection<Edit> edits, Map<String, ClassNode> classes) {
+        Map<MethodKey, Integer> required = new LinkedHashMap<>();
+        for (StackEdit edit : stackEdits) {
+            if (!edit.outputOrder().isEmpty()) required.merge(edit.location().method(),
+                    edit.inputTypes().stream().mapToInt(Type::getSize).sum(), Integer::sum);
+        }
+        Map<InstructionLocation, List<Argument>> grouped = arguments.stream().collect(Collectors.groupingBy(Argument::location));
+        for (var group : grouped.entrySet()) {
+            var types = Type.getArgumentTypes(group.getValue().getFirst().original().descriptor());
+            for (Argument argument : group.getValue()) types[argument.parameter()] = argument.representation();
+            required.merge(group.getKey().method(), java.util.Arrays.stream(types).mapToInt(Type::getSize).sum(), Integer::sum);
+        }
+        for (Edit edit : edits) {
+            if (edit.action() != Action.REPLACE_PRODUCER) continue;
+            MethodKey key = edit.location().method();
+            if (!classes.containsKey(key.owner())) continue;
+            var method = ClassFiles.findMethod(classes.get(key.owner()), key.name(), key.descriptor());
+            if (method == null) continue;
+            var call = (MethodInsnNode) method.instructions.get(edit.location().instruction());
+            int slots = java.util.Arrays.stream(Type.getArgumentTypes(call.desc))
+                    .mapToInt(Type::getSize).sum() + (call.getOpcode() == Opcodes.INVOKESTATIC ? 0 : 1);
+            required.merge(key, slots, Integer::sum);
+        }
+        return required;
+    }
+
+    private static List<StackEdit> mergeStacks(List<RepresentationPlan> plans, List<PlanConflict> conflicts) {
+        Map<InstructionLocation, List<StackEdit>> groups = plans.stream().flatMap(plan -> plan.stackEdits().stream())
+                .collect(Collectors.groupingBy(StackEdit::location, () -> new TreeMap<>(LOCATIONS), Collectors.toList()));
+        List<StackEdit> result = new ArrayList<>();
+        for (var entry : groups.entrySet()) {
+            StackEdit first = entry.getValue().getFirst();
+            var evidence = MigrationEvidence.merge(entry.getValue().stream().map(StackEdit::contributors).toList());
+            if (entry.getValue().stream().anyMatch(edit -> !edit.inputTypes().equals(first.inputTypes())
+                    || !edit.outputOrder().equals(first.outputOrder()) || edit.replaceInstruction() != first.replaceInstruction())) {
+                conflicts.add(new PlanConflict(entry.getKey(), "STACK_PLAN_CONFLICT", "Incompatible logical stack shapes", evidence));
+                continue;
+            }
+            Map<Integer, List<OperandEncoding>> operands = entry.getValue().stream().flatMap(edit -> edit.encodings().stream())
+                    .collect(Collectors.groupingBy(OperandEncoding::index, TreeMap::new, Collectors.toList()));
+            List<OperandEncoding> encodings = new ArrayList<>();
+            for (var operand : operands.entrySet()) {
+                OperandEncoding encoding = operand.getValue().getFirst();
+                var sources = MigrationEvidence.merge(operand.getValue().stream().map(OperandEncoding::contributors).toList());
+                if (operand.getValue().stream().anyMatch(other -> !other.encoding().equals(encoding.encoding()))) {
+                    conflicts.add(new PlanConflict(entry.getKey(), "REPRESENTATION_RULE_CONFLICT",
+                            "Incompatible encoders for operand=" + operand.getKey(), sources));
+                } else {
+                    encodings.add(new OperandEncoding(operand.getKey(), encoding.encoding(), sources));
+                }
+            }
+            result.add(new StackEdit(entry.getKey(), first.inputTypes(), first.outputOrder(), first.replaceInstruction(), encodings, evidence));
+        }
+        return List.copyOf(result);
     }
 
     private static void verifyMethodCandidates(String base, List<String> candidates, MethodKey method,

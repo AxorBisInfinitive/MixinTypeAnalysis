@@ -14,6 +14,8 @@ import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.analysis.Analyzer;
 import org.objectweb.asm.tree.analysis.AnalyzerException;
+import org.objectweb.asm.tree.analysis.BasicInterpreter;
+import org.objectweb.asm.tree.analysis.BasicValue;
 import org.objectweb.asm.tree.analysis.Frame;
 import org.objectweb.asm.tree.analysis.SourceInterpreter;
 import org.objectweb.asm.tree.analysis.SourceValue;
@@ -45,6 +47,7 @@ public final class MethodFlow {
     private final AnalyzerException failure;
     private final Map<SourceValue, OriginValue> origins = new IdentityHashMap<>();
     private final List<AbstractInsnNode> instructionView;
+    private Frame<BasicValue>[] typeFrames;
 
     public MethodFlow(String owner, MethodNode method) {
         key = new MethodKey(owner, method.name, method.desc);
@@ -132,6 +135,17 @@ public final class MethodFlow {
         return origins.get(frame.getStack(frame.getStackSize() - 1));
     }
 
+    public Type stackType(int index, int value) {
+        if (typeFrames == null) {
+            try {
+                typeFrames = new Analyzer<>(new BasicInterpreter()).analyze(key.owner(), method);
+            } catch (AnalyzerException failure) {
+                throw new IllegalArgumentException("Invalid stack types in " + key, failure);
+            }
+        }
+        return typeFrames[index].getStack(value).getType();
+    }
+
     public List<ConsumedInput> inputs(AbstractInsnNode instruction) {
         return consumedInputs.getOrDefault(instruction, Map.of()).entrySet().stream()
                 .sorted(Map.Entry.comparingByKey())
@@ -195,7 +209,7 @@ public final class MethodFlow {
 
         @Override
         public void returnOperation(AbstractInsnNode instruction, SourceValue value, SourceValue expected) {
-            consume(instruction, value);
+            consumeInputs(instruction, value);
         }
 
         @Override

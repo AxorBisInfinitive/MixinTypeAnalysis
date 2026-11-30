@@ -200,6 +200,11 @@ public final class RepresentationPlanApplier {
             MethodNode method = ClassFiles.findMethod(nodes.get(key.owner()), key.name(), key.descriptor());
             applyEdit(edit, nodes.get(key.owner()), method, instructions.get(key)[edit.location().instruction()]);
         }
+        for (StackEdit edit : plan.stackEdits()) {
+            MethodKey key = edit.location().method();
+            MethodNode method = ClassFiles.findMethod(nodes.get(key.owner()), key.name(), key.descriptor());
+            applyStack(edit, method, instructions.get(key)[edit.location().instruction()]);
+        }
         Map<InstructionLocation, List<Argument>> grouped = new java.util.LinkedHashMap<>();
         for (Argument argument : arguments) {
             grouped.computeIfAbsent(argument.location(), ignored -> new java.util.ArrayList<>()).add(argument);
@@ -259,6 +264,32 @@ public final class RepresentationPlanApplier {
             if (method == null) throw new IllegalStateException("Missing method for generic signature " + key);
             method.signature = signature.signature();
         }
+    }
+
+    private static void applyStack(StackEdit edit, MethodNode method, AbstractInsnNode instruction) {
+        InsnList replacement = new InsnList();
+        if (edit.outputOrder().isEmpty()) {
+            for (int index = edit.inputTypes().size() - 1; index >= 0; index--) {
+                replacement.add(new InsnNode(edit.inputTypes().get(index).getSize() == 2 ? Opcodes.POP2 : Opcodes.POP));
+            }
+        } else {
+            int[] slots = new int[edit.inputTypes().size()];
+            for (int index = 0; index < slots.length; index++) {
+                slots[index] = method.maxLocals;
+                method.maxLocals += edit.inputTypes().get(index).getSize();
+            }
+            for (int index = slots.length - 1; index >= 0; index--) {
+                replacement.add(new VarInsnNode(edit.inputTypes().get(index).getOpcode(Opcodes.ISTORE), slots[index]));
+            }
+            for (int index : edit.outputOrder()) {
+                replacement.add(new VarInsnNode(edit.inputTypes().get(index).getOpcode(Opcodes.ILOAD), slots[index]));
+                for (OperandEncoding encoding : edit.encodings()) {
+                    if (encoding.index() == index) replacement.add(invoke(encoding.encoding().helper()));
+                }
+            }
+        }
+        method.instructions.insertBefore(instruction, replacement);
+        if (edit.replaceInstruction()) method.instructions.remove(instruction);
     }
 
     private static void encodeBoxed(InsnList code, MethodKey encoder, Type representation) {

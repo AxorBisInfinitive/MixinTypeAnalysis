@@ -15,6 +15,7 @@ import love.crysh.mixinta.diagnostic.RuleRequirement;
 import love.crysh.mixinta.model.DependencyKind;
 import love.crysh.mixinta.model.ElementState;
 import love.crysh.mixinta.model.MethodKey;
+import love.crysh.mixinta.model.MigrationDemand;
 import love.crysh.mixinta.model.MigrationEvidence;
 import love.crysh.mixinta.model.ProgramPoint;
 import love.crysh.mixinta.model.PropagationEdge;
@@ -85,11 +86,10 @@ final class RepresentationDiagnostics {
                 default -> failurePoint.detail().startsWith("operand=") || failurePoint.detail().startsWith("capture=")
                         ? failurePoint.detail() : "";
             };
-            Type originalType = migration.returnContainer()
-                    ? Type.getReturnType(migration.target().descriptor())
-                    : Type.getArgumentTypes(migration.target().descriptor())[migration.parameter()];
-            var requirement = new MigrationEvidence(migration.id(), migration.target(), migration.parameter(),
-                    representation.getDescriptor(), relevant, anchors.stream().map(ConstraintGraph.Subject::point).distinct().toList());
+            Type originalType = migration.returnContainer() ? Type.getReturnType(migration.target().descriptor()) : migration.originalType();
+            var requirement = new MigrationEvidence(new MigrationDemand(migration.id(), migration.target(), migration.parameter(),
+                    representation.getDescriptor(), migration.kind()), relevant,
+                    anchors.stream().map(ConstraintGraph.Subject::point).distinct().toList());
             int instruction = issue.site().index();
             Diagnostic diagnostic = new Diagnostic(issue.code(), issue.site().method(), instruction, issue.parameter(),
                     issue.message(), migration.id(), work.orderedEdges(java.util.stream.Stream.concat(relevant.stream(), referenceEvidence(relatedStorages(issue)).stream()).toList()), issue.candidates(),
@@ -191,11 +191,13 @@ final class RepresentationDiagnostics {
         }
         var first = conflict.contributors().getFirst();
         var point = conflict.storages().isEmpty() ? conflict.point() : observations.getFirst().access();
-        String original = Type.getArgumentTypes(first.target().descriptor())[first.parameter()].getDescriptor();
+        String original = first.parameter() >= 0 ? Type.getArgumentTypes(first.target().descriptor())[first.parameter()].getDescriptor()
+                : Type.getReturnType(first.target().descriptor()).getDescriptor();
         return new Diagnostic(conflict.code(), point.method(), point.instruction(), conflict.parameter(), conflict.message())
                 .withContext(first.target(), first.parameter(), original, first.representation(), null, List.of(), point.symbol())
                 .withMigrations(MigrationRequirement.fromEvidence(conflict.contributors()))
-                .withContainers(observations.stream().distinct().map(observation -> context(observation, facts)).toList());
+                .withContainers(observations.stream().distinct().map(observation -> context(observation, facts)).toList())
+                .withFailureDetail(conflict.ruleUse() == null ? "" : conflict.ruleUse().position().detail());
     }
 
     private List<ContainerObservation> observations(StorageSlot slot) {
@@ -206,7 +208,8 @@ final class RepresentationDiagnostics {
 
     private boolean matches(MigrationEvidence evidence) {
         return evidence.id().equals(migration.id()) && evidence.target().equals(migration.target())
-                && evidence.parameter() == migration.parameter() && evidence.representation().equals(representation.getDescriptor());
+                && evidence.parameter() == migration.parameter() && evidence.kind() == migration.kind()
+                && evidence.representation().equals(representation.getDescriptor());
     }
 
     private ContainerContext context(ContainerObservation observation) {
@@ -235,7 +238,7 @@ final class RepresentationDiagnostics {
     }
 
     private List<ContainerObservation> observationsAt(ProgramPoint point, RuleUse use) {
-        var subject = use.kind() == TypeRule.Kind.SOURCE ? ConstraintGraph.value(point) : ConstraintGraph.use(point, use.parameter());
+        var subject = use.kind() == TypeRule.Kind.SOURCE ? ConstraintGraph.value(point) : ConstraintGraph.use(point, use.position());
         return observationsAt(point, use.parameter(), graph.storages(List.of(subject)), use.kind() == TypeRule.Kind.SOURCE ? "PRODUCER" : "");
     }
 

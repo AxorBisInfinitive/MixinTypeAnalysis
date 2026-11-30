@@ -27,6 +27,7 @@ public record MigrationEvidence(MigrationDemand demand, List<PropagationEdge> de
     public MethodKey target() { return demand.target(); }
     public int parameter() { return demand.parameter(); }
     public String representation() { return demand.representation(); }
+    public MigrationKind kind() { return demand.kind(); }
 
     public static List<MigrationEvidence> merge(List<List<MigrationEvidence>> groups) {
         Map<MigrationDemand, MigrationEvidence> merged = new LinkedHashMap<>();

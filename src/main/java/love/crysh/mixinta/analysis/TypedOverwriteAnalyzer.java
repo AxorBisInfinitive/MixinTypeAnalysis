@@ -1,9 +1,9 @@
 package love.crysh.mixinta.analysis;
 
 import love.crysh.mixinta.analysis.declaration.Migration;
+import love.crysh.mixinta.analysis.declaration.MixinAnnotations;
 import love.crysh.mixinta.analysis.declaration.OverwriteBinding;
 import love.crysh.mixinta.analysis.declaration.OverwriteDeclaration;
-import love.crysh.mixinta.analysis.declaration.MixinAnnotations;
 import love.crysh.mixinta.analysis.declaration.RepresentationMigration;
 import love.crysh.mixinta.analysis.declaration.RepresentationRuleReader;
 import love.crysh.mixinta.bytecode.ClassByteSource;
@@ -167,7 +167,7 @@ public final class TypedOverwriteAnalyzer {
                     MethodKey targetKey = new MethodKey(target.name, original.name, original.desc);
                     List<RepresentationMigration> representations = RepresentationRuleReader.read(annotation, targetKey, method,
                             mixin.name, targets, mixins, hierarchy, diagnostics, effectiveTargets);
-                    boolean parameterMigration = representations.stream().anyMatch(value -> !value.returnContainer());
+                    boolean parameterMigration = representations.stream().anyMatch(RepresentationMigration::parameterMigration);
                     boolean returnMigration = representations.stream().anyMatch(RepresentationMigration::returnContainer);
                     if (original.desc.equals(method.desc) && parameterMigration) {
                         diagnostics.add(problem("INVALID_REPRESENTATION_RULE", location,
@@ -179,7 +179,7 @@ public final class TypedOverwriteAnalyzer {
                         diagnostics.add(problem("UNSUPPORTED_RETURN_CONTAINER_USE", originalKey,
                                 "Return container migration requires a private target method"));
                     }
-                    if (targetNames.size() > 1 && (parameterMigration || returnMigration)) {
+                    if (targetNames.size() > 1 && !representations.isEmpty()) {
                         diagnostics.add(problem("MULTI_TARGET_NOT_IMPLEMENTED", location, "Parameter migration needs one target class"));
                     }
                     if (!original.desc.equals(method.desc) || !representations.isEmpty()) {
@@ -261,10 +261,19 @@ public final class TypedOverwriteAnalyzer {
             MethodKey location, boolean matchingName, ClassHierarchy hierarchy, List<RepresentationMigration> representations, List<Diagnostic> diagnostics) {
         Type originalReturn = Type.getReturnType(original.desc);
         Type implementationReturn = Type.getReturnType(implementation.desc);
-        if (!originalReturn.equals(implementationReturn)
-                && (!PrimitiveConversions.isNumeric(originalReturn) || !PrimitiveConversions.isNumeric(implementationReturn))) {
-            diagnostics.add(problem("RETURN_TYPE_NOT_IMPLEMENTED", location,
-                    originalReturn + " -> " + implementationReturn + " requires numeric primitive return types"));
+        if (!originalReturn.equals(implementationReturn)) {
+            if (originalReturn.equals(Type.LONG_TYPE) && implementationReturn.getSort() == Type.OBJECT) {
+                MethodKey targetKey = new MethodKey(target.name, original.name, original.desc);
+                if (representations.stream().noneMatch(RepresentationMigration::returnValue)
+                        && diagnostics.stream().noneMatch(diagnostic -> diagnostic.code().equals("INVALID_RETURN_VALUE_MIGRATION")
+                                && targetKey.equals(diagnostic.method()))) {
+                    diagnostics.add(problem("MISSING_RETURN_VALUE_MIGRATION", location,
+                            "long -> object requires a returns declaration"));
+                }
+            } else if (!PrimitiveConversions.isNumeric(originalReturn) || !PrimitiveConversions.isNumeric(implementationReturn)) {
+                diagnostics.add(problem("RETURN_TYPE_NOT_IMPLEMENTED", location,
+                        originalReturn + " -> " + implementationReturn + " requires numeric primitive types or a long -> object declaration"));
+            }
         }
         Type[] originalParameters = Type.getArgumentTypes(original.desc);
         Type[] newParameters = Type.getArgumentTypes(implementation.desc);

@@ -5,7 +5,6 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
-import javax.tools.ToolProvider;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -20,6 +19,7 @@ import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import java.util.jar.JarOutputStream;
 import java.util.stream.Collectors;
+import javax.tools.ToolProvider;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -39,6 +39,217 @@ class TypedOverwriteIT {
             @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.READ)
             private static love.crysh.exp.BlockPos read(love.crysh.exp.BlockPos value){return java.util.Objects.requireNonNull(value);}
             """;
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void migratesReferenceReturnAcrossClassesAndContainerHelpers(boolean export) throws Exception {
+        List<String> options = export ? List.of("-Dmixinta.debug.export=true", "-Duser.dir=" + temporary) : List.of();
+        Result result = launch(Map.of(
+                SUBJECT, "package love.crysh.exp; public final class Subject { public static long value(){return 1;} public static long lookup(long value){return value;} }",
+                "love.crysh.exp.BlockPos", "package love.crysh.exp; public record BlockPos(long value){}",
+                "love.crysh.exp.Caller", """
+                        package love.crysh.exp;
+                        public final class Caller {
+                            private static long legacy(long value){return value;}
+                            private static long consume(java.util.Map<String,Long> values){
+                                long value=values.get("key");
+                                return Subject.lookup(value)+legacy(value);
+                            }
+                            public static long run(){
+                                java.util.Map<String,Long> values=new java.util.HashMap<>();
+                                values.put("key",Subject.value());
+                                return consume(values);
+                            }
+                        }
+                        """,
+                "love.crysh.exp.Main", """
+                        package love.crysh.exp;
+                        public final class Main {
+                            public static void main(String[] args){
+                                System.out.println("BUSINESS_EXECUTED");
+                                System.out.println("RESULT="+Caller.run());
+                            }
+                        }
+                        """), Map.of("SubjectMixin", mixin("SubjectMixin", 1000, referenceReturnMixin(true))), options);
+        result.success();
+        result.contains("RESULT=4294967298");
+        if (export) {
+            Path root = temporary.resolve(".mixinta.out/class/love/crysh/exp");
+            var subject = love.crysh.mixinta.bytecode.ClassFiles.read(Files.readAllBytes(root.resolve("Subject.class")));
+            assertNotNull(love.crysh.mixinta.bytecode.ClassFiles.findMethod(subject, "value", "()Llove/crysh/exp/BlockPos;"));
+            var caller = love.crysh.mixinta.bytecode.ClassFiles.read(Files.readAllBytes(root.resolve("Caller.class")));
+            var consume = caller.methods.stream().filter(method -> method.name.equals("consume")).findFirst().orElseThrow();
+            assertTrue(consume.signature.contains("Llove/crysh/exp/BlockPos;"), consume.signature);
+        }
+    }
+
+    @Test
+    void rejectsReferenceReturnWithoutTheRequiredEncoderBeforeBusinessStarts() throws Exception {
+        Result result = launch(Map.of(
+                SUBJECT, "package love.crysh.exp; public final class Subject { public static long value(){return 1;} public static long lookup(long value){return value;} public static long run(){long value=value();return value^3L;} }",
+                "love.crysh.exp.BlockPos", "package love.crysh.exp; public record BlockPos(long value){}",
+                "love.crysh.exp.Main", "package love.crysh.exp; public class Main { public static void main(String[] args){System.out.println(Subject.run());System.out.println(\"BUSINESS_EXECUTED\");} }"),
+                Map.of("SubjectMixin", mixin("SubjectMixin", 1000, referenceReturnMixin(false))), List.of());
+        result.failure("MISSING_ENCODE_RULE", "return value: long -> BlockPos", "operand=0");
+    }
+
+    @Test
+    void combinesRecursiveReferenceReturnsAndReturnedContainerMigrationThroughFabric() throws Exception {
+        Result result = launch(Map.of(
+                SUBJECT, """
+                        package love.crysh.exp;
+                        public final class Subject {
+                            private static long first(int depth){return 1;}
+                            private static long second(int depth){return 2;}
+                            private static java.util.Queue<Long> load(){
+                                java.util.Queue<Long> values=new java.util.ArrayDeque<>();
+                                values.add(first(5));return values;
+                            }
+                            private static long lookup(long value){return value;}
+                            private static long legacy(long value){return value;}
+                            public static long run(){
+                                long value=load().remove();
+                                return lookup(value)+legacy(value);
+                            }
+                        }
+                        """,
+                "love.crysh.exp.BlockPos", "package love.crysh.exp; public record BlockPos(long value){}",
+                "love.crysh.exp.Main", "package love.crysh.exp; public class Main { public static void main(String[] args){System.out.println(\"BUSINESS_EXECUTED\");System.out.println(\"RESULT=\"+Subject.run());} }"),
+                Map.of("SubjectMixin", mixin("SubjectMixin", 1000, """
+                        @love.crysh.mixinta.anno.TypedOverwrite(method="first(I)J",returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                        private static love.crysh.exp.BlockPos first(int depth){return depth==0?new love.crysh.exp.BlockPos(4294967297L):second(depth-1);}
+                        @love.crysh.mixinta.anno.TypedOverwrite(method="second(I)J",returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                        private static love.crysh.exp.BlockPos second(int depth){return depth==0?new love.crysh.exp.BlockPos(4294967297L):first(depth-1);}
+                        @love.crysh.mixinta.anno.TypedOverwrite(method="load()Ljava/util/Queue;",returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                        private static java.util.Queue<love.crysh.exp.BlockPos> load(){
+                            java.util.Queue<love.crysh.exp.BlockPos> values=new java.util.ArrayDeque<>();
+                            values.add(first(5));return values;
+                        }
+                        @love.crysh.mixinta.anno.TypedOverwrite(method="lookup(J)J",parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0,rules=SubjectMixin.class))
+                        private static long lookup(love.crysh.exp.BlockPos value){return value.value();}
+                        @love.crysh.mixinta.anno.TypeRule(love.crysh.mixinta.anno.TypeRule.Kind.READ)
+                        private static love.crysh.exp.BlockPos read(love.crysh.exp.BlockPos value){return java.util.Objects.requireNonNull(value);}
+                        @love.crysh.mixinta.anno.TypeRule(love.crysh.mixinta.anno.TypeRule.Kind.ENCODE)
+                        private static long encode(love.crysh.exp.BlockPos value){return (int)value.value();}
+                        """)), List.of("-Dmixinta.debug.export=true", "-Duser.dir=" + temporary));
+        result.success();
+        result.contains("RESULT=4294967298");
+        var subject = love.crysh.mixinta.bytecode.ClassFiles.read(Files.readAllBytes(
+                temporary.resolve(".mixinta.out/class/love/crysh/exp/Subject.class")));
+        assertNotNull(love.crysh.mixinta.bytecode.ClassFiles.findMethod(subject, "first", "(I)Llove/crysh/exp/BlockPos;"));
+        assertNotNull(love.crysh.mixinta.bytecode.ClassFiles.findMethod(subject, "second", "(I)Llove/crysh/exp/BlockPos;"));
+        assertEquals("()Ljava/util/Queue<Llove/crysh/exp/BlockPos;>;",
+                love.crysh.mixinta.bytecode.ClassFiles.findMethod(subject, "load", "()Ljava/util/Queue;").signature);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rejectsSourceOverlappingNumericTargetMigrationBeforeBusinessStarts(boolean returnMigration) throws Exception {
+        String implementation = returnMigration
+                ? "public static double legacy(long value){return value+0.5;}"
+                : "public static long legacy(double value){return (long)value;}";
+        Result result = launch(Map.of(
+                SUBJECT, "package love.crysh.exp; public final class Subject { public static long value(){return 1;} public static long lookup(long value){return value;} public static long legacy(long value){return value;} public static long run(){return lookup(legacy(7L));} }",
+                "love.crysh.exp.BlockPos", "package love.crysh.exp; public record BlockPos(long value){}",
+                "love.crysh.exp.Main", "package love.crysh.exp; public class Main { public static void main(String[] args){System.out.println(Subject.run());System.out.println(\"BUSINESS_EXECUTED\");} }"),
+                Map.of("SubjectMixin", mixin("SubjectMixin", 1000, referenceReturnMixin(true) + """
+                        @love.crysh.mixinta.anno.TypedOverwrite(method="legacy(J)J")
+                        %s
+                        @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,
+                            method="love.crysh.exp.Subject.legacy(J)J",binding=love.crysh.mixinta.anno.TypeRule.Binding.ARGUMENT)
+                        private static love.crysh.exp.BlockPos sourceLegacy(long value){return new love.crysh.exp.BlockPos(value);}
+                        """.formatted(implementation))), List.of());
+        result.failure(returnMigration ? "RETURN_SOURCE_RULE_CONFLICT" : "SOURCE_TARGET_RULE_CONFLICT", "legacy");
+        assertFalse(result.log().contains("OUTPUT_VERIFICATION_FAILED"), result.log());
+        assertFalse(result.log().contains("VerifyError"), result.log());
+    }
+
+    @Test
+    void propagatesReferenceReturnStackMergesAcrossClasses() throws Exception {
+        Result result = launch(Map.of(
+                SUBJECT, "package love.crysh.exp; public final class Subject { public static boolean flag; public static long value(){return 1;} public static long other(long value){return (int)value;} public static long lookup(long value){return value;} }",
+                "love.crysh.exp.BlockPos", "package love.crysh.exp; public record BlockPos(long value){}",
+                "love.crysh.exp.Caller", "package love.crysh.exp; public final class Caller { private static long legacy(long value){return value;} public static long run(){return legacy(Subject.flag?Subject.value():Subject.other(4294967298L));} }",
+                "love.crysh.exp.Main", """
+                        package love.crysh.exp;
+                        public final class Main {
+                            public static void main(String[] args){
+                                System.out.println("BUSINESS_EXECUTED");
+                                System.out.println("FALSE_RESULT="+Caller.run());
+                                Subject.flag=true;
+                                System.out.println("TRUE_RESULT="+Caller.run());
+                            }
+                        }
+                        """), Map.of("SubjectMixin", mixin("SubjectMixin", 1000, referenceReturnMixin(true) + """
+                        @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,
+                            method="love.crysh.exp.Subject.other(J)J",binding=love.crysh.mixinta.anno.TypeRule.Binding.ARGUMENT)
+                        private static love.crysh.exp.BlockPos source(long value){return new love.crysh.exp.BlockPos(value);}
+                        """)), List.of());
+        result.success();
+        result.contains("FALSE_RESULT=2", "TRUE_RESULT=1");
+    }
+
+    @Test
+    void rejectsUnresolvedReferenceReturnStackMergesBeforeBusinessStarts() throws Exception {
+        Result result = launch(Map.of(
+                SUBJECT, "package love.crysh.exp; public final class Subject { public static boolean flag; public static long value(){return 1;} public static long lookup(long value){return value;} public static long run(){return flag?value():5L;} }",
+                "love.crysh.exp.BlockPos", "package love.crysh.exp; public record BlockPos(long value){}",
+                "love.crysh.exp.Main", "package love.crysh.exp; public class Main { public static void main(String[] args){System.out.println(Subject.run());System.out.println(\"BUSINESS_EXECUTED\");} }"),
+                Map.of("SubjectMixin", mixin("SubjectMixin", 1000, referenceReturnMixin(true))), List.of());
+        result.failure("MISSING_PRODUCER_RULE", "return value: long -> BlockPos");
+        assertFalse(result.log().contains("OUTPUT_VERIFICATION_FAILED"), result.log());
+        assertFalse(result.log().contains("VerifyError"), result.log());
+    }
+
+    @Test
+    void retainsTheFirstFailureForLateOldReferenceReturnCalls() throws Exception {
+        String original = "package love.crysh.exp; public final class Subject { public static long value(){return 1;} public static long lookup(long value){return value;} }";
+        Path late = compile("late-reference-return", Map.of(SUBJECT, original,
+                "love.crysh.exp.LateCaller", "package love.crysh.exp; public class LateCaller { public static long call(){return Subject.value();} }"), List.of());
+        Result result = launch(Map.of(
+                SUBJECT, original,
+                "love.crysh.exp.BlockPos", "package love.crysh.exp; public record BlockPos(long value){}",
+                "love.crysh.exp.Main", """
+                        package love.crysh.exp;
+                        public final class Main {
+                            public static void main(String[] args) throws Throwable {
+                                Subject.value();
+                                byte[] bytes;
+                                try(var input=Main.class.getResourceAsStream("/late-reference-return.bin")){bytes=input.readAllBytes();}
+                                var lookup=java.lang.invoke.MethodHandles.lookup();
+                                ClassFormatError first;
+                                try {lookup.defineClass(bytes);throw new AssertionError("Late definition succeeded");}
+                                catch(ClassFormatError failure){first=failure;}
+                                var runtime=Class.forName("love.crysh.mixinta.runtime.TypedOverwriteRuntime");
+                                var field=runtime.getDeclaredField("failure");field.setAccessible(true);
+                                Object retained=field.get(null);
+                                try {lookup.defineClass(bytes);throw new AssertionError("Second late definition succeeded");}
+                                catch(ClassFormatError failure){
+                                    if(retained==null||field.get(null)!=retained)throw new AssertionError("Failure identity changed");
+                                    System.out.println("FIRST_FAILURE_RETAINED");
+                                    throw first;
+                                }
+                            }
+                        }
+                        """), Map.of("SubjectMixin", mixin("SubjectMixin", 1000, referenceReturnMixin(true))), List.of(), Map.of(),
+                Map.of("late-reference-return.bin", Files.readAllBytes(late.resolve("love/crysh/exp/LateCaller.class"))));
+        result.failure("LATE_OLD_DESCRIPTOR", "FIRST_FAILURE_RETAINED");
+        assertFalse(result.log().contains("NoSuchMethodError"), result.log());
+    }
+
+    private static String referenceReturnMixin(boolean encoder) {
+        return """
+                @love.crysh.mixinta.anno.TypedOverwrite(method="value()J",returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                public static love.crysh.exp.BlockPos value(){return new love.crysh.exp.BlockPos(4294967297L);}
+                @love.crysh.mixinta.anno.TypedOverwrite(method="lookup(J)J",parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0,rules=SubjectMixin.class))
+                public static long lookup(love.crysh.exp.BlockPos value){return value.value();}
+                @love.crysh.mixinta.anno.TypeRule(love.crysh.mixinta.anno.TypeRule.Kind.READ)
+                private static love.crysh.exp.BlockPos read(love.crysh.exp.BlockPos value){return java.util.Objects.requireNonNull(value);}
+                """ + (encoder ? """
+                @love.crysh.mixinta.anno.TypeRule(love.crysh.mixinta.anno.TypeRule.Kind.ENCODE)
+                private static long encode(love.crysh.exp.BlockPos value){return (int)value.value();}
+                """ : "");
+    }
 
     @Test
     void migratesPrivateReturnedContainerThroughFabricMixinAndRuntime() throws Exception {

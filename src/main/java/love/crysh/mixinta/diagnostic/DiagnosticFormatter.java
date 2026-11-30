@@ -1,13 +1,14 @@
 package love.crysh.mixinta.diagnostic;
 
 import love.crysh.mixinta.model.MethodKey;
+import love.crysh.mixinta.model.MigrationKind;
 import love.crysh.mixinta.model.ProgramPoint;
 import love.crysh.mixinta.model.PropagationEdge;
 
 import org.objectweb.asm.Type;
 
-import java.util.ArrayList;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -64,6 +65,10 @@ final class DiagnosticFormatter {
                 if (migration.parameter() >= 0) {
                     requirement = "parameter " + migration.parameter() + ": "
                             + displayType(Type.getArgumentTypes(migration.target().descriptor())[migration.parameter()].getDescriptor(), verbosity)
+                            + " -> " + displayType(migration.representation(), verbosity);
+                } else if (migration.kind() == MigrationKind.RETURN_VALUE) {
+                    requirement = "return value: "
+                            + displayType(Type.getReturnType(migration.target().descriptor()).getDescriptor(), verbosity)
                             + " -> " + displayType(migration.representation(), verbosity);
                 } else {
                     requirement = "return container elements -> " + displayType(migration.representation(), verbosity);

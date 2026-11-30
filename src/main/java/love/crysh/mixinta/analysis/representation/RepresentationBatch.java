@@ -1,21 +1,21 @@
 package love.crysh.mixinta.analysis.representation;
 
 import love.crysh.mixinta.analysis.AnalysisMetrics;
-
 import love.crysh.mixinta.analysis.container.ContainerAnalysis;
 import love.crysh.mixinta.analysis.container.ContainerContract;
 import love.crysh.mixinta.analysis.container.StorageSlot;
 import love.crysh.mixinta.analysis.declaration.Migration;
-import love.crysh.mixinta.bytecode.InputSymbols;
 import love.crysh.mixinta.analysis.declaration.RepresentationMigration;
 import love.crysh.mixinta.analysis.declaration.RepresentationRule;
 import love.crysh.mixinta.analysis.plan.RepresentationPlanMerger;
 import love.crysh.mixinta.anno.TypeRule;
 import love.crysh.mixinta.bytecode.ClassHierarchy;
+import love.crysh.mixinta.bytecode.InputSymbols;
 import love.crysh.mixinta.diagnostic.Diagnostic;
 import love.crysh.mixinta.model.ElementState;
 import love.crysh.mixinta.model.InstructionLocation;
 import love.crysh.mixinta.model.MethodKey;
+import love.crysh.mixinta.model.MigrationDemand;
 import love.crysh.mixinta.model.MigrationEvidence;
 import love.crysh.mixinta.model.ProgramPoint;
 
@@ -44,8 +44,9 @@ public final class RepresentationBatch {
         }
 
         List<MigrationEvidence> requirements() {
-            return declarations.stream().map(value -> new MigrationEvidence(value.id(), value.target(), value.parameter(),
-                    value.representation().getDescriptor(), facts().dependencies())).toList();
+            return declarations.stream().map(value -> new MigrationEvidence(new MigrationDemand(
+                    value.id(), value.target(), value.parameter(), value.representation().getDescriptor(), value.kind()),
+                    facts().dependencies(), List.of())).toList();
         }
 
         MigrationEvidence requirement(ProgramPoint point, RuleUse use) {
@@ -53,7 +54,7 @@ public final class RepresentationBatch {
         }
 
         ConstraintGraph.Subject subject(ProgramPoint point, RuleUse use) {
-            return use.kind() == TypeRule.Kind.SOURCE ? ConstraintGraph.value(point) : ConstraintGraph.use(point, use.parameter());
+            return use.kind() == TypeRule.Kind.SOURCE ? ConstraintGraph.value(point) : ConstraintGraph.use(point, use.position());
         }
     }
 
@@ -68,8 +69,10 @@ public final class RepresentationBatch {
         List<Session> sessions = declarations.stream().sorted(Comparator.comparing((RepresentationMigration value) -> value.target().toString())
                 .thenComparingInt(RepresentationMigration::parameter).thenComparing(RepresentationMigration::id))
                 .map(value -> new Session(List.of(value))).toList();
-        var includedTargetBodies = declarations.stream().filter(RepresentationMigration::returnContainer)
-                .map(RepresentationMigration::target).collect(java.util.stream.Collectors.toUnmodifiableSet());
+        var includedTargetBodies = declarations.stream().filter(value -> !value.parameterMigration())
+                .flatMap(value -> java.util.stream.Stream.of(value.target(), java.util.Optional.ofNullable(targets.get(value.target()))
+                        .map(Migration::implementation).orElse(value.target())))
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
         var containers = ContainerAnalysis.analyzeAll(classes, targets.keySet(), includedTargetBodies, inputSymbols, hierarchy,
                 sessions.stream().map(session -> session.declarations.getFirst().containers()).toList(), metrics);
         ClassHierarchy queries = hierarchy.readOnlyQueries();
@@ -82,7 +85,7 @@ public final class RepresentationBatch {
         try {
             try {
                 timed(metrics, AnalysisMetrics.Stage.REPRESENTATION_INPUT, () -> {
-                    containers.forEach((contracts, analysis) -> inputs.put(contracts, new RepresentationInput(analysis, targets.keySet(), inputSymbols)));
+                    containers.forEach((contracts, analysis) -> inputs.put(contracts, new RepresentationInput(analysis, targets, inputSymbols)));
                     return null;
                 });
                 timed(metrics, AnalysisMetrics.Stage.REPRESENTATION_PROPAGATION, () -> {
@@ -183,7 +186,7 @@ public final class RepresentationBatch {
 
     private static boolean sameRequirement(MigrationEvidence first, MigrationEvidence second) {
         return first.target().equals(second.target()) && first.parameter() == second.parameter()
-                && first.id().equals(second.id()) && first.representation().equals(second.representation());
+                && first.kind() == second.kind() && first.id().equals(second.id()) && first.representation().equals(second.representation());
     }
 
     private static void validateIdentities(List<Session> sessions, List<BatchConflict> conflicts) {
@@ -206,7 +209,8 @@ public final class RepresentationBatch {
         var orderedUses = uses.entrySet().stream().sorted(Comparator
                 .comparing((Map.Entry<RuleUse, List<Session>> entry) -> entry.getKey().location().method().toString())
                 .thenComparingInt(entry -> entry.getKey().location().instruction())
-                .thenComparing(entry -> entry.getKey().kind().name()).thenComparingInt(entry -> entry.getKey().parameter())).toList();
+                .thenComparing(entry -> entry.getKey().kind().name()).thenComparing(entry -> entry.getKey().position().kind().name())
+                .thenComparingInt(entry -> entry.getKey().position().index())).toList();
         for (var entry : orderedUses) {
             List<Session> owners = entry.getValue();
             if (owners.size() < 2 || owners.stream().map(session -> session.declarations.getFirst().representation()).distinct().count() > 1) continue;
@@ -232,7 +236,7 @@ public final class RepresentationBatch {
             }
             conflicts.add(conflict("REPRESENTATION_RULE_CONFLICT", new ProgramPoint(location.method(), location.instruction(),
                     usePoint.symbol()), entry.getKey().parameter(), requirements,
-                    "Incompatible " + entry.getKey().kind() + " rules at one use parameter=" + entry.getKey().parameter())
+                    "Incompatible " + entry.getKey().kind() + " rules at " + entry.getKey().position().detail())
                     .withRuleUse(entry.getKey()));
         }
     }

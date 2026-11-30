@@ -6,10 +6,11 @@ import love.crysh.mixinta.model.DependencyKind;
 import love.crysh.mixinta.model.InstructionLocation;
 import love.crysh.mixinta.model.ProgramPoint;
 import love.crysh.mixinta.model.PropagationEdge;
+import love.crysh.mixinta.model.UsePosition;
 
 import java.util.ArrayDeque;
-import java.util.Collection;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -21,21 +22,7 @@ import java.util.Set;
 final class ConstraintGraph {
     enum Kind { VALUE, USE, STORAGE, UNKNOWN }
 
-    enum UseKind { ARGUMENT, RECEIVER, OPERAND, CAPTURE, OTHER }
-
-    record UseIdentity(UseKind kind, int index) {
-        String detail() {
-            return switch (kind) {
-                case ARGUMENT -> "parameter=" + index;
-                case RECEIVER -> "receiver";
-                case OPERAND -> "operand=" + index;
-                case CAPTURE -> "capture=" + index;
-                case OTHER -> "use";
-            };
-        }
-    }
-
-    record Subject(ProgramPoint location, Kind kind, UseIdentity use, StorageSlot storage) {
+    record Subject(ProgramPoint location, Kind kind, UsePosition use, StorageSlot storage) {
         ProgramPoint point() {
             String detail = switch (kind) {
                 case VALUE -> "";
@@ -86,24 +73,24 @@ final class ConstraintGraph {
     }
 
     static Subject use(ProgramPoint point, int parameter) {
-        UseIdentity identity = parameter < 0 ? new UseIdentity(UseKind.OTHER, -1)
-                : new UseIdentity(UseKind.ARGUMENT, parameter);
+        UsePosition identity = parameter < 0 ? new UsePosition(UsePosition.Kind.OTHER, -1)
+                : new UsePosition(UsePosition.Kind.ARGUMENT, parameter);
         return use(point, identity);
     }
 
     static Subject receiver(ProgramPoint point) {
-        return use(point, new UseIdentity(UseKind.RECEIVER, -1));
+        return use(point, new UsePosition(UsePosition.Kind.RECEIVER, -1));
     }
 
     static Subject operand(ProgramPoint point, int index) {
-        return use(point, new UseIdentity(UseKind.OPERAND, index));
+        return use(point, new UsePosition(UsePosition.Kind.OPERAND, index));
     }
 
     static Subject capture(ProgramPoint point, int index) {
-        return use(point, new UseIdentity(UseKind.CAPTURE, index));
+        return use(point, new UsePosition(UsePosition.Kind.CAPTURE, index));
     }
 
-    private static Subject use(ProgramPoint point, UseIdentity identity) {
+    static Subject use(ProgramPoint point, UsePosition identity) {
         return new Subject(new ProgramPoint(point.method(), point.instruction(), point.symbol()), Kind.USE, identity, null);
     }
 
@@ -140,7 +127,7 @@ final class ConstraintGraph {
         Set<Subject> result = new LinkedHashSet<>();
         for (Subject subject : locations.getOrDefault(new InstructionLocation(point.method(), point.instruction()), List.of())) {
             work.atVisits++;
-            if (parameter < 0 || subject.kind() == Kind.USE && subject.use().kind() == UseKind.ARGUMENT
+            if (parameter < 0 || subject.kind() == Kind.USE && subject.use().kind() == UsePosition.Kind.ARGUMENT
                     && subject.use().index() == parameter) result.add(subject);
         }
         return result;

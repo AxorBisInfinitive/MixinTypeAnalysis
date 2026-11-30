@@ -17,6 +17,7 @@ import love.crysh.mixinta.model.DependencyKind;
 import love.crysh.mixinta.model.MethodKey;
 import love.crysh.mixinta.model.ProgramPoint;
 import love.crysh.mixinta.model.PropagationEdge;
+import love.crysh.mixinta.model.UsePosition;
 
 import org.objectweb.asm.ConstantDynamic;
 import org.objectweb.asm.Handle;
@@ -62,6 +63,7 @@ final class RepresentationValidator {
     private final RepresentationProblems problems;
     private final Type representation;
     private final ElementFacts batch;
+    private final boolean returnFlow;
 
     RepresentationValidator(RepresentationMigration migration, PropagationResult propagation,
             RepresentationInput input, Map<MethodKey, Migration> targets, Map<String, ClassNode> classes,
@@ -78,6 +80,11 @@ final class RepresentationValidator {
         flows = input.flows();
         sites = input.sites();
         migrated = input.nodes(facts.migrated());
+        returnFlow = migration.returnValue() || migrated.stream().anyMatch(origin -> {
+            if (!(origin instanceof MethodInsnNode call)) return false;
+            Migration target = target(input.sites().get(origin).method(), call, targets, input.inputSymbols, hierarchy);
+            return target != null && target.representations().stream().anyMatch(RepresentationMigration::returnValue);
+        });
         storages = facts.storages();
         selected = input.sourceRules(propagation.rules());
         containerUses = input.containerUses();
@@ -184,19 +191,27 @@ final class RepresentationValidator {
                     checkReference(constant.cst, site);
                 } else if (instruction.getOpcode() == Opcodes.ARETURN || instruction.getOpcode() == Opcodes.PUTSTATIC
                         || instruction.getOpcode() == Opcodes.PUTFIELD || instruction.getOpcode() == Opcodes.AASTORE) {
-                    if (input.work.touches(flow.source().top(index), migrated) && !nullOnly(flow.source().top(index))) {
+                    boolean declaredReturn = instruction.getOpcode() == Opcodes.ARETURN && targets.values().stream()
+                            .anyMatch(target -> target.implementation().equals(site.method()) && target.representations().stream()
+                                    .anyMatch(value -> value.returnValue() && value.representation().equals(representation)));
+                    if (!declaredReturn && input.work.touches(flow.source().top(index), migrated) && !nullOnly(flow.source().top(index))) {
                         problems.problem("UNSUPPORTED_REFERENCE_USE", site, pathFor(flow.source().top(index)) + " <- reference sink at " + site.describe());
                     }
                 } else if (instruction.getOpcode() == Opcodes.LRETURN && input.work.touches(flow.source().top(index), migrated)) {
-                    requireEncoder(site);
+                    helper(TypeRule.Kind.ENCODE, site, new UsePosition(UsePosition.Kind.RETURN, -1));
+                } else if (returnFlow && longOperands(instruction.getOpcode()) != null) {
+                    Type[] operands = longOperands(instruction.getOpcode());
+                    for (int operand = 0; operand < operands.length; operand++) {
+                        OriginValue value = flow.source().stack(index, flow.source().stackSize(index) - operands.length + operand);
+                        if (input.work.touches(value, migrated)) {
+                            helper(TypeRule.Kind.ENCODE, site, new UsePosition(UsePosition.Kind.OPERAND, operand));
+                        }
+                    }
                 } else if (instruction.getOpcode() >= Opcodes.DUP && instruction.getOpcode() <= Opcodes.SWAP) {
-                    // Stack shuffles preserve the verifier type and source identity.
-                } else if (instruction instanceof MethodInsnNode constructor && constructor.name.equals("<init>")
-                        && constructor.getOpcode() == Opcodes.INVOKESPECIAL
-                        && migratedAllocationReceiver(flow, index, constructor)) {
-                    // Initializing a newly allocated value does not expose or consume its migrated representation.
+                    // 栈重排按输入逻辑值生成独立计划，不建立表示消费边界。
                 } else if (!(instruction instanceof VarInsnNode)
                         && instruction.getOpcode() != Opcodes.POP
+                        && instruction.getOpcode() != Opcodes.POP2
                         && !(instruction instanceof TypeInsnNode cast && cast.getOpcode() == Opcodes.CHECKCAST
                         && cast.desc.equals("java/lang/Long"))
                         && flow.source().consumed(instruction).stream()
@@ -240,6 +255,7 @@ final class RepresentationValidator {
         }
         if (receiverPresent && input.work.touches(flow.source().receiver(index, call), migrated)
                 && !nullOnly(flow.source().receiver(index, call))
+                && !alreadyTypedReference(flow.source().receiver(index, call), representation, hierarchy, sites)
                 && !(isUnbox(call) && migrated.contains(call))
                 && !(call.name.equals("<init>") && migratedAllocationReceiver(flow, index, call))) {
             problemUse("UNSUPPORTED_REFERENCE_USE", site, ConstraintGraph.receiver(site.point()), flow.source().receiver(index, call),
@@ -258,6 +274,8 @@ final class RepresentationValidator {
             if (!input.work.touches(value, migrated)) {
                 continue;
             }
+            if ((arguments[parameter].getSort() == Type.OBJECT || arguments[parameter].getSort() == Type.ARRAY)
+                    && alreadyTypedReference(value, representation, hierarchy, sites)) continue;
             if (nullOnly(value) && (arguments[parameter].getSort() == Type.OBJECT || arguments[parameter].getSort() == Type.ARRAY)) continue;
             Migration target = target(site.method(), call, targets, input.inputSymbols, hierarchy);
             boolean matchingTarget = target != null && target.representations().stream().anyMatch(declaration ->
@@ -335,18 +353,31 @@ final class RepresentationValidator {
     }
 
     private RepresentationRule helper(TypeRule.Kind kind, AnalysisSite site, int parameter) {
-        if (kind == TypeRule.Kind.READ) graph.link(ConstraintGraph.use(site.point(), parameter), ConstraintGraph.value(site.point()), DependencyKind.UNBOXING);
-        else if (site.index() >= 0 && site.flow().source().instruction(site.index()) instanceof MethodInsnNode call && parameter >= 0) {
-            linkUse(site, parameter, site.flow().source().argument(site.index(), call, parameter));
-        } else if (site.index() >= 0) linkUse(site, parameter, site.flow().source().top(site.index()));
+        return helper(kind, site, new UsePosition(parameter >= 0 ? UsePosition.Kind.ARGUMENT : UsePosition.Kind.OTHER, parameter));
+    }
+
+    private RepresentationRule helper(TypeRule.Kind kind, AnalysisSite site, UsePosition position) {
+        int parameter = position.kind() == UsePosition.Kind.ARGUMENT ? position.index() : -1;
+        var subject = ConstraintGraph.use(site.point(), position);
+        if (kind == TypeRule.Kind.READ) {
+            graph.link(subject, ConstraintGraph.value(site.point()), DependencyKind.UNBOXING);
+        } else if (position.kind() == UsePosition.Kind.OPERAND) {
+            int count = longOperands(site.flow().source().instruction(site.index()).getOpcode()).length;
+            linkUse(subject, site.flow().source().stack(site.index(), site.flow().source().stackSize(site.index()) - count + position.index()));
+        } else if (site.index() >= 0 && site.flow().source().instruction(site.index()) instanceof MethodInsnNode call && parameter >= 0) {
+            linkUse(subject, site.flow().source().argument(site.index(), call, parameter));
+        } else if (site.index() >= 0) {
+            linkUse(subject, site.flow().source().top(site.index()));
+        }
         List<RepresentationRule> candidates = migration.rules().stream().filter(rule -> rule.kind() == kind).toList();
         if (candidates.size() != 1) {
             problems.candidateProblem(candidates.isEmpty() ? "MISSING_" + kind + "_RULE" : "AMBIGUOUS_" + kind + "_RULE", site, parameter,
-                    "Expected one " + kind + " helper", candidates.stream().map(rule -> rule.id() + " applicable").toList());
+                    "Expected one " + kind + " helper", candidates.stream().map(rule -> rule.id() + " applicable").toList(),
+                    Set.of(), Set.of(subject), position.detail());
             return null;
         }
         checkHelperAccess(candidates.getFirst().helper(), site, parameter);
-        rules.put(new RuleUse(location(site), kind, parameter), candidates.getFirst());
+        rules.put(new RuleUse(location(site), kind, position), candidates.getFirst());
         return candidates.getFirst();
     }
 
@@ -363,10 +394,6 @@ final class RepresentationValidator {
         if ((type.access & Opcodes.ACC_PUBLIC) == 0 && !packageName(type.name).equals(packageName(site.method().owner()))) {
             problems.candidateProblem("REPRESENTATION_TYPE_NOT_ACCESSIBLE", site, parameter, "Representation type is inaccessible from " + site.method() + ": " + type.name, List.of());
         }
-    }
-
-    private void requireEncoder(AnalysisSite site) {
-        helper(TypeRule.Kind.ENCODE, site);
     }
 
     private boolean isSelectedStorage(StorageId storage) {

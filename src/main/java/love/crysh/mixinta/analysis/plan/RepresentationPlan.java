@@ -17,7 +17,7 @@ import java.util.List;
 public record RepresentationPlan(List<Edit> edits, List<Argument> arguments, List<Local> locals,
         List<Bridge> bridges, List<PlanChange> changes, List<PropagationEdge> dependencies,
         List<MethodSignature> methodSignatures, List<PlanConflict> planningConflicts,
-        List<SignatureRewrite> signatureRewrites) {
+        List<SignatureRewrite> signatureRewrites, List<StackEdit> stackEdits) {
     public RepresentationPlan {
         edits = List.copyOf(edits);
         arguments = List.copyOf(arguments);
@@ -28,6 +28,29 @@ public record RepresentationPlan(List<Edit> edits, List<Argument> arguments, Lis
         methodSignatures = List.copyOf(methodSignatures);
         planningConflicts = List.copyOf(planningConflicts);
         signatureRewrites = List.copyOf(signatureRewrites);
+        stackEdits = List.copyOf(stackEdits);
+    }
+
+    public RepresentationPlan(List<Edit> edits, List<Argument> arguments, List<Local> locals,
+            List<Bridge> bridges, List<PlanChange> changes, List<PropagationEdge> dependencies,
+            List<MethodSignature> methodSignatures, List<PlanConflict> planningConflicts,
+            List<SignatureRewrite> signatureRewrites) {
+        this(edits, arguments, locals, bridges, changes, dependencies, methodSignatures, planningConflicts, signatureRewrites, List.of());
+    }
+
+    public record OperandEncoding(int index, Encoding encoding, List<MigrationEvidence> contributors) {
+        public OperandEncoding { contributors = List.copyOf(contributors); }
+    }
+
+    /** inputTypes 按栈底到栈顶排列，outputOrder 保存消费前需要重载的值序列。 */
+    public record StackEdit(InstructionLocation location, List<Type> inputTypes, List<Integer> outputOrder,
+            boolean replaceInstruction, List<OperandEncoding> encodings, List<MigrationEvidence> contributors) {
+        public StackEdit {
+            inputTypes = List.copyOf(inputTypes);
+            outputOrder = List.copyOf(outputOrder);
+            encodings = List.copyOf(encodings);
+            contributors = List.copyOf(contributors);
+        }
     }
 
     public RepresentationPlan(List<Edit> edits, List<Argument> arguments, List<Local> locals,

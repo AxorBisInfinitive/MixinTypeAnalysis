@@ -5,7 +5,9 @@ import love.crysh.mixinta.anno.TypeRule;
 import love.crysh.mixinta.bytecode.ClassFiles;
 import love.crysh.mixinta.bytecode.ClassHierarchy;
 import love.crysh.mixinta.diagnostic.Diagnostic;
+import love.crysh.mixinta.diagnostic.MigrationRequirement;
 import love.crysh.mixinta.model.MethodKey;
+import love.crysh.mixinta.model.MigrationKind;
 
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
@@ -166,29 +168,61 @@ public final class RepresentationRuleReader {
                     containerRules.put(owner, containers);
                 }
                 result.add(new RepresentationMigration(id, target, parameter, representation, owner, rules,
-                        containers, null, null, new MethodKey(mixinOwner, implementation.name, implementation.desc)));
+                        containers, null, null, new MethodKey(mixinOwner, implementation.name, implementation.desc),
+                        MigrationKind.PARAMETER, before[parameter]));
             } catch (RuntimeException failure) {
                 diagnostics.add(new Diagnostic("INVALID_REPRESENTATION_RULE", target, -1, parameter, failure.getMessage()));
             }
         }
         List<AnnotationNode> returnDeclarations = returns(annotation);
+        Type originalReturn = Type.getReturnType(target.descriptor());
+        Type implementationReturn = Type.getReturnType(implementation.desc);
+        boolean returnValue = !originalReturn.equals(implementationReturn);
         if (returnDeclarations.size() > 1) {
-            diagnostics.add(new Diagnostic("INVALID_RETURN_CONTAINER_MIGRATION", target, -1, -1,
-                    "At most one return container migration is supported"));
+            diagnostics.add(new Diagnostic(returnValue ? "INVALID_RETURN_VALUE_MIGRATION" : "INVALID_RETURN_CONTAINER_MIGRATION",
+                    target, -1, -1, "At most one return migration is supported"));
             return result;
         }
         for (AnnotationNode declaration : returnDeclarations) {
             MethodKey implementationMethod = new MethodKey(mixinOwner, implementation.name, implementation.desc);
-            Type originalReturn = Type.getReturnType(target.descriptor());
             var position = originalReturn.getSort() == Type.OBJECT
                     ? love.crysh.mixinta.model.SignaturePosition.methodReturn(target, originalReturn.getInternalName(), 0)
                     : null;
             GenericContainerSignatures.Container originalContainer = null;
             GenericContainerSignatures.Container implementationContainer = null;
             try {
-                Type implementationReturn = Type.getReturnType(implementation.desc);
-                if (!originalReturn.equals(implementationReturn)) {
-                    throw new IllegalArgumentException("Return container migration requires the same erased return descriptor");
+                if (returnValue) {
+                    if (!originalReturn.equals(Type.LONG_TYPE) || implementationReturn.getSort() != Type.OBJECT) {
+                        throw new IllegalArgumentException("Return value representation requires long -> object");
+                    }
+                    Type ruleType = (Type) ClassFiles.value(declaration, "rules", null);
+                    if (ruleType == null || ruleType.getSort() != Type.OBJECT) {
+                        throw new IllegalArgumentException("Missing return rules class");
+                    }
+                    String owner = ruleType.getInternalName();
+                    ClassNode ruleClass = mixins.get(owner);
+                    String mergedOwner = null;
+                    if (ruleClass != null) {
+                        if (!ruleTargets(ruleClass, owner, target.owner(), effectiveTargets)) {
+                            throw new IllegalArgumentException("Return rules Mixin must have the same single target " + target.owner());
+                        }
+                        mergedOwner = target.owner();
+                    } else {
+                        ruleClass = originals.containsKey(owner) ? originals.get(owner) : hierarchy.get(owner);
+                        if ((ruleClass.access & Opcodes.ACC_PUBLIC) == 0) {
+                            throw new IllegalArgumentException("Return rules class must be public " + owner);
+                        }
+                    }
+                    String id = (String) ClassFiles.value(declaration, "id", "");
+                    if (id.isEmpty()) id = target + " return value";
+                    List<RepresentationRule> rules = readRules(ruleClass, owner, mergedOwner, target, implementationReturn, hierarchy);
+                    ClassNode resolvedRuleClass = ruleClass;
+                    List<ContainerContract> contracts = containerRules.computeIfAbsent(owner,
+                            ignored -> ContainerRuleReader.read(resolvedRuleClass, hierarchy, target, -1, diagnostics));
+                    result.add(new RepresentationMigration(id, target, -1, implementationReturn, owner, rules, contracts,
+                            null, GenericContainerSignatures.remapMixinOwner(implementation.signature, mixinOwner, target.owner()),
+                            implementationMethod, MigrationKind.RETURN_VALUE, originalReturn));
+                    continue;
                 }
                 if (originalReturn.getSort() != Type.OBJECT
                         || !isSupportedSequence(originalReturn.getInternalName())) {
@@ -257,7 +291,8 @@ public final class RepresentationRuleReader {
                         ignored -> ContainerRuleReader.read(resolvedRuleClass, hierarchy, target, -1, diagnostics));
                 result.add(new RepresentationMigration(id, target, -1, implementationContainer.element(), owner,
                         rules, contracts, originalSignature, implementationSignature,
-                        new MethodKey(mixinOwner, implementation.name, implementation.desc)));
+                        new MethodKey(mixinOwner, implementation.name, implementation.desc),
+                        MigrationKind.RETURN_CONTAINER_ELEMENT, Type.LONG_TYPE));
             } catch (GenericContainerSignatures.SignatureUnavailableException failure) {
                 var source = failure.side() == GenericContainerSignatures.SignatureSide.ORIGINAL_TARGET
                         ? love.crysh.mixinta.diagnostic.SignatureDiagnosticContext.SignatureSource.ORIGINAL_TARGET
@@ -269,6 +304,14 @@ public final class RepresentationRuleReader {
                                 List.of(target), List.of(implementationMethod), List.of(), position,
                                 "", "", List.of(), source, -1)));
             } catch (RuntimeException failure) {
+                if (returnValue) {
+                    String id = (String) ClassFiles.value(declaration, "id", "");
+                    if (id.isEmpty()) id = target + " return value";
+                    diagnostics.add(new Diagnostic("INVALID_RETURN_VALUE_MIGRATION", target, -1, -1, failure.getMessage())
+                            .withMigrations(List.of(new MigrationRequirement(id, target, -1,
+                                    implementationReturn.getDescriptor(), List.of(), List.of(), MigrationKind.RETURN_VALUE))));
+                    continue;
+                }
                 String originalType = originalContainer == null ? "" : originalContainer.element().getDescriptor();
                 String targetType = implementationContainer == null ? "" : implementationContainer.element().getDescriptor();
                 List<String> candidates = java.util.stream.Stream.of(originalType, targetType)
@@ -281,6 +324,17 @@ public final class RepresentationRuleReader {
             }
         }
         return result;
+    }
+
+    private static boolean ruleTargets(ClassNode ruleClass, String owner, String target,
+            Map<String, List<String>> effectiveTargets) {
+        if (effectiveTargets != null) return effectiveTargets.getOrDefault(owner, List.of()).equals(List.of(target));
+        AnnotationNode mixin = ClassFiles.annotation(ruleClass.invisibleAnnotations, MixinAnnotations.MIXIN);
+        List<?> values = (List<?>) ClassFiles.value(mixin, "value", List.of());
+        List<?> names = (List<?>) ClassFiles.value(mixin, "targets", List.of());
+        return values.size() + names.size() == 1
+                && (values.size() == 1 && ((Type) values.getFirst()).getInternalName().equals(target)
+                || names.size() == 1 && names.getFirst().toString().replace('.', '/').equals(target));
     }
 
     private static List<RepresentationRule> readRules(ClassNode ruleClass, String owner, String mergedOwner,
@@ -362,7 +416,7 @@ public final class RepresentationRuleReader {
         }
         return new RepresentationMigration(migration.id(), migration.target(), migration.parameter(), migration.representation(),
                 migration.rulesOwner(), rules, migration.containers(), migration.originalSignature(),
-                migration.implementationSignature(), migration.implementationMethod());
+                migration.implementationSignature(), migration.implementationMethod(), migration.kind(), migration.originalType());
     }
 
     private static List<AnnotationNode> parameters(AnnotationNode annotation) {

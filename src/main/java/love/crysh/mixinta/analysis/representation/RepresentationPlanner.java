@@ -1,25 +1,26 @@
 package love.crysh.mixinta.analysis.representation;
 
 import love.crysh.mixinta.analysis.container.ContainerFlow;
-import love.crysh.mixinta.analysis.container.MethodContainerSummary;
-import love.crysh.mixinta.analysis.container.StorageReferences;
-import love.crysh.mixinta.analysis.declaration.GenericContainerSignatures;
 import love.crysh.mixinta.analysis.container.ContainerReference;
 import love.crysh.mixinta.analysis.container.ContainerSummary;
 import love.crysh.mixinta.analysis.container.JdkContainerSummaries;
+import love.crysh.mixinta.analysis.container.MethodContainerSummary;
+import love.crysh.mixinta.analysis.container.StorageReferences;
 import love.crysh.mixinta.analysis.container.StorageReferences;
 import love.crysh.mixinta.analysis.container.StorageSlot;
+import love.crysh.mixinta.analysis.declaration.GenericContainerSignatures;
 import love.crysh.mixinta.analysis.declaration.Migration;
 import love.crysh.mixinta.analysis.declaration.RepresentationMigration;
 import love.crysh.mixinta.analysis.declaration.RepresentationRule;
 import love.crysh.mixinta.analysis.flow.OriginValue;
-import love.crysh.mixinta.analysis.plan.RepresentationPlan;
 import love.crysh.mixinta.analysis.plan.PlanConflict;
+import love.crysh.mixinta.analysis.plan.RepresentationPlan;
 import love.crysh.mixinta.anno.TypeRule;
 import love.crysh.mixinta.bytecode.ClassFiles;
 import love.crysh.mixinta.bytecode.ClassHierarchy;
-import love.crysh.mixinta.model.MethodKey;
 import love.crysh.mixinta.model.InstructionLocation;
+import love.crysh.mixinta.model.MethodKey;
+import love.crysh.mixinta.model.MigrationDemand;
 import love.crysh.mixinta.model.MigrationEvidence;
 import love.crysh.mixinta.model.PlanAction;
 import love.crysh.mixinta.model.PlanChange;
@@ -27,6 +28,7 @@ import love.crysh.mixinta.model.ProgramPoint;
 import love.crysh.mixinta.model.PropagationEdge;
 import love.crysh.mixinta.model.SignaturePosition;
 import love.crysh.mixinta.model.SignatureRewrite;
+import love.crysh.mixinta.model.UsePosition;
 
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
@@ -72,6 +74,7 @@ final class RepresentationPlanner {
     private final List<SignatureRewrite> signatureRewrites = new ArrayList<>();
     private final List<PlanConflict> planningConflicts = new ArrayList<>();
     private final List<PlanChange> changes = new ArrayList<>();
+    private final List<RepresentationPlan.StackEdit> stackEdits = new ArrayList<>();
     private final Map<MethodKey, RepresentationPlan.Bridge> bridges = new LinkedHashMap<>();
 
     RepresentationPlanner(List<RepresentationMigration> migrations, RepresentationInput input, ValidationResult validated,
@@ -97,7 +100,7 @@ final class RepresentationPlanner {
 
     RepresentationPlan plan() {
         flows.forEach(this::plan);
-        if (migration.returnContainer()) {
+        if (!storages.isEmpty() && (migration.returnContainer() || migration.returnValue())) {
             for (ContainerFlow flow : flows) {
                 MethodContainerSummary summary = input.containers().summaries().get(flow.source().key());
                 if (summary == null) continue;
@@ -112,15 +115,14 @@ final class RepresentationPlanner {
                         .filter(flow.source()::reachable).findFirst().orElse(-1);
                 for (int parameter = 0; parameter < summary.parameters().size(); parameter++) {
                     boolean selectedParameter = false;
+                    StorageReferences references = null;
                     if (firstInstruction >= 0 && parameterSlot < flow.source().localCount(firstInstruction)) {
-                        StorageReferences references = flow.aliases().local(firstInstruction, parameterSlot);
+                        references = flow.aliases().local(firstInstruction, parameterSlot);
                         selectedParameter = selectedStorage(references);
                     }
                     if (selectedParameter) {
                         try {
-                            signature = GenericContainerSignatures.replaceParameterElement(signature, parameter,
-                                    Type.getType(summary.parameters().get(parameter).descriptor()).getInternalName(),
-                                    Type.getObjectType("java/lang/Long"), representation);
+                            signature = methodStorageSignature(signature, flow.source().key(), parameter, references);
                         } catch (IllegalArgumentException failure) {
                             planningConflicts.add(signatureConflict(flow.source().key(), failure.getMessage(), false));
                             validSignature = false;
@@ -133,9 +135,11 @@ final class RepresentationPlanner {
                         selectedStorage(input.containers().callGraph().resolve(flow.source().key(), returned.value())));
                 if (selectedReturn) {
                     try {
-                        signature = GenericContainerSignatures.replaceReturnedElement(signature,
-                                Type.getReturnType(flow.source().key().descriptor()).getInternalName(),
-                                Type.getObjectType("java/lang/Long"), representation);
+                        Set<ContainerReference> returnedReferences = new LinkedHashSet<>();
+                        summary.returns().forEach(returned -> returnedReferences.addAll(
+                                input.containers().callGraph().resolve(flow.source().key(), returned.value()).references()));
+                        signature = methodStorageSignature(signature, flow.source().key(), -1,
+                                new StorageReferences(returnedReferences, Set.of(), false));
                     } catch (IllegalArgumentException failure) {
                         planningConflicts.add(signatureConflict(flow.source().key(), failure.getMessage(), true));
                         validSignature = false;
@@ -158,7 +162,21 @@ final class RepresentationPlanner {
             }
         }
         return new RepresentationPlan(edits, arguments, locals, List.copyOf(bridges.values()), changes, dependencies,
-                methodSignatures, planningConflicts, signatureRewrites);
+                methodSignatures, planningConflicts, signatureRewrites, stackEdits);
+    }
+
+    private String methodStorageSignature(String signature, MethodKey method, int parameter, StorageReferences references) {
+        String type = GenericContainerSignatures.methodTypeSignature(signature, parameter);
+        LocalSignatureChange changed = localSignatureChange(type, references);
+        if (type.equals(changed.signature())) return signature;
+        MigrationEvidence source = sourceRequirement(changed.storages().stream().map(ConstraintGraph::storage).toList());
+        List<SignatureRewrite> requirements = GenericContainerSignatures.typeChanges(type, changed.signature()).stream().map(change -> {
+            SignaturePosition position = parameter < 0
+                    ? SignaturePosition.methodReturn(method, change.owner(), change.argument(), change.typePath())
+                    : SignaturePosition.methodParameter(method, parameter, change.owner(), change.argument(), change.typePath());
+            return new SignatureRewrite(position, change.original(), change.replacement(), source, migration.implementationMethod());
+        }).toList();
+        return GenericContainerSignatures.applyMethodRewrites(signature, method, requirements);
     }
 
     private PlanConflict signatureConflict(MethodKey method, String message, boolean returned) {
@@ -191,6 +209,7 @@ final class RepresentationPlanner {
             }
             AbstractInsnNode instruction = flow.source().instruction(index);
             AnalysisSite site = new AnalysisSite(flow, index);
+            planStack(site);
             if (instruction instanceof VarInsnNode variable) {
                 if (variable.getOpcode() == Opcodes.LLOAD && input.work.touches(flow.source().local(index, variable.var), migrated)) {
                     edit(site, RepresentationPlan.Action.LOAD_REFERENCE, null);
@@ -201,6 +220,14 @@ final class RepresentationPlanner {
                     && cast.desc.equals("java/lang/Long") && input.work.touches(flow.source().top(index), migrated)) {
                 if (!nullOnly(flow.source().top(index))) edit(site, RepresentationPlan.Action.CAST_REFERENCE, null);
             } else if (instruction instanceof MethodInsnNode call) {
+                Migration returned = target(site.method(), call, targets, input.inputSymbols, hierarchy);
+                if (migrated.contains(call) && returned != null
+                        && returned.representations().stream().anyMatch(RepresentationMigration::returnValue)) {
+                    var source = sourceRequirement(graph.at(site.point(), -1));
+                    edits.add(new RepresentationPlan.Edit(location(site), RepresentationPlan.Action.MIGRATE_INVOCATION,
+                            returned.implementation(), representation, TypeRule.Binding.RECEIVER, 0, source));
+                    changes.add(PlanChange.of(site.method(), index, PlanAction.MIGRATE_INVOCATION, migration.id(), ""));
+                }
                 if (selected.containsKey(call)) {
                     edit(site, RepresentationPlan.Action.REPLACE_PRODUCER, selected.get(call));
                 } else if (isBox(call) && effectiveValue(call)) {
@@ -237,6 +264,8 @@ final class RepresentationPlanner {
                         }
                         if (nullOnly(flow.source().argument(index, call, parameter))
                                 && (parameters[parameter].getSort() == Type.OBJECT || parameters[parameter].getSort() == Type.ARRAY)) continue;
+                        if ((parameters[parameter].getSort() == Type.OBJECT || parameters[parameter].getSort() == Type.ARRAY)
+                                && alreadyTypedReference(flow.source().argument(index, call, parameter), representation, hierarchy, sites)) continue;
                         if (compatibleWrite(site, call, parameter)) {
                             continue;
                         }
@@ -251,10 +280,62 @@ final class RepresentationPlanner {
                     }
                 }
             } else if (instruction.getOpcode() == Opcodes.LRETURN && input.work.touches(flow.source().top(index), migrated)) {
-                edit(site, RepresentationPlan.Action.ENCODE_RETURN, helper(TypeRule.Kind.ENCODE, site));
+                var rule = rules.get(new RuleUse(location(site), TypeRule.Kind.ENCODE,
+                        new UsePosition(UsePosition.Kind.RETURN, -1)));
+                edit(site, RepresentationPlan.Action.ENCODE_RETURN, rule);
             }
         }
         planLocalMetadata(flow);
+    }
+
+    private void planStack(AnalysisSite site) {
+        var flow = site.flow().source();
+        int index = site.index();
+        Type[] operation = longOperands(flow.instruction(index).getOpcode());
+        StackOperations.Shuffle shuffle = StackOperations.shuffle(flow, index);
+        if (operation == null && shuffle == null) return;
+        int count = operation != null ? operation.length : shuffle.inputs();
+        int start = flow.stackSize(index) - count;
+        boolean affected = java.util.stream.IntStream.range(0, count)
+                .anyMatch(operand -> input.work.touches(flow.stack(index, start + operand), migrated));
+        if (!affected) return;
+        List<Type> types = new ArrayList<>();
+        List<RepresentationPlan.OperandEncoding> encodings = new ArrayList<>();
+        boolean widthChanged = false;
+        for (int operand = 0; operand < count; operand++) {
+            OriginValue value = flow.stack(index, start + operand);
+            Type type = stackType(site, start + operand, value);
+            types.add(type);
+            widthChanged |= type.getSize() != value.width();
+            if (operation == null || !input.work.touches(value, migrated)) continue;
+            var position = new UsePosition(UsePosition.Kind.OPERAND, operand);
+            RepresentationRule rule = rules.get(new RuleUse(location(site), TypeRule.Kind.ENCODE, position));
+            if (rule == null) continue;
+            var source = sourceRequirement(List.of(ConstraintGraph.use(site.point(), position)));
+            encodings.add(new RepresentationPlan.OperandEncoding(operand,
+                    new RepresentationPlan.Encoding(representation, accessibleHelper(rule.helper(), site, source)), List.of(source)));
+        }
+        if (operation == null && !widthChanged || operation != null && encodings.isEmpty()) return;
+        List<Integer> order = operation != null ? java.util.stream.IntStream.range(0, count).boxed().toList() : shuffle.order();
+        var source = sourceRequirement(graph.at(site.point(), -1));
+        stackEdits.add(new RepresentationPlan.StackEdit(location(site), types, order, operation == null, encodings, List.of(source)));
+        changes.add(PlanChange.of(site.method(), index, operation == null ? PlanAction.REWRITE_STACK : PlanAction.ENCODE_OPERANDS,
+                migration.id(), ""));
+    }
+
+    private Type stackType(AnalysisSite site, int stackIndex, OriginValue value) {
+        if (input.work.touches(value, migrated) && !nullOnly(value)) return representation;
+        if (batch != null) {
+            for (AbstractInsnNode origin : value.origins()) {
+                AnalysisSite producer = sites.get(origin);
+                ElementFacts.Fact fact = producer == null ? null : batch.values.get(location(producer));
+                if (fact != null && fact.state() == love.crysh.mixinta.model.ElementState.MIGRATED && !fact.requirements().isEmpty()
+                        && origin.getOpcode() != Opcodes.ACONST_NULL) {
+                    return Type.getType(fact.requirements().getFirst().representation());
+                }
+            }
+        }
+        return site.flow().source().stackType(site.index(), stackIndex);
     }
 
     private void edit(AnalysisSite site, RepresentationPlan.Action action, RepresentationRule rule) {
@@ -350,8 +431,8 @@ final class RepresentationPlanner {
 
     private MigrationEvidence sourceRequirement(
             java.util.Collection<ConstraintGraph.Subject> anchors) {
-        return new MigrationEvidence(migration.id(), migration.target(), migration.parameter(),
-                representation.getDescriptor(), graph.evidence(anchors),
+        return new MigrationEvidence(new MigrationDemand(migration.id(), migration.target(), migration.parameter(),
+                representation.getDescriptor(), migration.kind()), graph.evidence(anchors),
                 anchors.stream().map(ConstraintGraph.Subject::point).distinct().sorted(java.util.Comparator.comparing(ProgramPoint::key)).toList());
     }
 
@@ -392,6 +473,9 @@ final class RepresentationPlanner {
             if (GenericContainerSignatures.isTypeVariableArgument(result, owner, entry.getKey(), List.of())) {
                 continue;
             }
+            Type element = GenericContainerSignatures.exactTypeArgument(result, owner, entry.getKey(), List.of());
+            if (element != null && element.getSort() == Type.OBJECT && !element.equals(Type.getObjectType("java/lang/Long"))
+                    && hierarchy.isAssignable(element.getInternalName(), representation.getInternalName())) continue;
             result = GenericContainerSignatures.replaceTypeArgument(result, owner, entry.getKey(),
                     Type.getObjectType("java/lang/Long"), representation);
             changed.addAll(entry.getValue());

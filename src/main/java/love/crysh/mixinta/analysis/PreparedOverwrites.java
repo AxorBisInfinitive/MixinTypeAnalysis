@@ -22,9 +22,11 @@ import love.crysh.mixinta.bytecode.ClassFiles;
 import love.crysh.mixinta.bytecode.ClassHierarchy;
 import love.crysh.mixinta.diagnostic.Diagnostic;
 import love.crysh.mixinta.diagnostic.TypedOverwriteException;
+import love.crysh.mixinta.model.InstructionLocation;
 import love.crysh.mixinta.model.MethodKey;
 
 import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FrameNode;
@@ -249,7 +251,38 @@ public final class PreparedOverwrites {
             }
         }
         TypedOverwriteException.throwIfErrors(diagnostics);
+        validateLocalCapacity(nodes, representationPlans, calls, returns, diagnostics);
+        TypedOverwriteException.throwIfErrors(diagnostics);
         return new TransformationPlan(snapshot, migrations, calls, returns, representationPlans, methodOverwrites, overwrites, resources);
+    }
+
+    private static void validateLocalCapacity(Map<String, ClassNode> classes, List<RepresentationPlan> plans,
+            List<CallSite> calls, List<ReturnSite> returns, List<Diagnostic> diagnostics) {
+        Map<MethodKey, Integer> required = new HashMap<>();
+        Set<InstructionLocation> adaptedCalls = plans.stream().flatMap(plan -> plan.arguments().stream())
+                .map(RepresentationPlan.Argument::location).collect(java.util.stream.Collectors.toSet());
+        for (RepresentationPlan plan : plans) {
+            RepresentationPlanMerger.temporaryLocals(plan, classes)
+                    .forEach((key, count) -> required.merge(key, count, Integer::sum));
+        }
+        Map<MethodKey, Integer> argumentSlots = new HashMap<>();
+        for (CallSite call : calls) {
+            if (adaptedCalls.contains(new InstructionLocation(call.caller(), call.instruction()))) continue;
+            int slots = Arrays.stream(Type.getArgumentTypes(call.migration().original().descriptor()))
+                    .mapToInt(Type::getSize).sum();
+            argumentSlots.merge(call.caller(), slots, Math::max);
+        }
+        argumentSlots.forEach((key, count) -> required.merge(key, count, Integer::sum));
+        for (ReturnSite result : returns) {
+            if (!result.stores().isEmpty()) required.merge(result.caller(),
+                    Type.getReturnType(result.migration().implementation().descriptor()).getSize(), Integer::sum);
+        }
+        required.forEach((key, count) -> {
+            MethodNode method = ClassFiles.findMethod(classes.get(key.owner()), key.name(), key.descriptor());
+            if ((long) method.maxLocals + count > 65535) {
+                diagnostics.add(problem("LOCAL_VARIABLE_LIMIT", key, -1, "Combined transformation temporaries exceed max_locals"));
+            }
+        });
     }
 
     private void validateMergedMethods(OverwriteBinding binding, Map<String, ClassNode> nodes,
