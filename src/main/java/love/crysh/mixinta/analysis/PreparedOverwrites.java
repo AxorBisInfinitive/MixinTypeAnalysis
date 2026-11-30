@@ -1,6 +1,7 @@
 package love.crysh.mixinta.analysis;
 
 import love.crysh.mixinta.analysis.container.ContainerContract;
+import love.crysh.mixinta.analysis.container.ContainerAnalysis;
 import love.crysh.mixinta.analysis.declaration.ContainerRuleReader;
 import love.crysh.mixinta.analysis.declaration.Migration;
 import love.crysh.mixinta.bytecode.InputSymbols;
@@ -14,6 +15,8 @@ import love.crysh.mixinta.analysis.plan.ReturnSite;
 import love.crysh.mixinta.analysis.plan.RepresentationPlan;
 import love.crysh.mixinta.analysis.plan.MethodOverwritePlan;
 import love.crysh.mixinta.analysis.representation.RepresentationBatch;
+import love.crysh.mixinta.analysis.representation.PrimitiveReturnContainerPlanner;
+import love.crysh.mixinta.analysis.plan.RepresentationPlanMerger;
 import love.crysh.mixinta.bytecode.ClassByteSource;
 import love.crysh.mixinta.bytecode.ClassFiles;
 import love.crysh.mixinta.bytecode.ClassHierarchy;
@@ -218,6 +221,31 @@ public final class PreparedOverwrites {
             for (MethodNode method : node.methods) {
                 MethodKey caller = new MethodKey(node.name, method.name, method.desc);
                 PrimitiveCallAnalyzer.analyzeMethod(caller, method, byTarget, inputSymbols, hierarchy, calls, returns, diagnostics);
+            }
+        }
+        if (returns.stream().anyMatch(result -> !result.boxingCalls().isEmpty())) {
+            var containerGroups = ContainerAnalysis.analyzeAll(nodes, Set.of(), inputSymbols, hierarchy,
+                    List.of(containerContracts.values()), metrics);
+            var containerAnalysis = containerGroups.get(Set.copyOf(containerContracts.values()));
+            if (containerAnalysis == null) {
+                diagnostics.add(new Diagnostic("UNRESOLVED_PRIMITIVE_RETURN_CONTAINER", null, -1, -1,
+                        "Primitive return container analysis did not produce its contract group"));
+            } else {
+                var primitiveContainerPlan = PrimitiveReturnContainerPlanner.plan(containerAnalysis, returns, hierarchy);
+                diagnostics.addAll(primitiveContainerPlan.diagnostics());
+                if (!primitiveContainerPlan.plan().signatureRewrites().isEmpty()
+                        || !primitiveContainerPlan.plan().edits().isEmpty()) {
+                    representationPlans.add(primitiveContainerPlan.plan());
+                }
+                if (!representationPlans.isEmpty()) {
+                    var merged = RepresentationPlanMerger.merge(representationPlans, nodes);
+                    merged.conflicts().forEach(conflict -> diagnostics.add(new Diagnostic(conflict.code(),
+                            conflict.location().method(), conflict.location().instruction(), -1, conflict.message())));
+                    if (merged.plan().isPresent()) {
+                        representationPlans.clear();
+                        representationPlans.add(merged.plan().orElseThrow());
+                    }
+                }
             }
         }
         TypedOverwriteException.throwIfErrors(diagnostics);

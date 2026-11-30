@@ -187,6 +187,20 @@ public final class GenericContainerSignatures {
         return writer.toString();
     }
 
+    public static Type exactTypeArgument(String signature, String owner, int argument, List<Integer> path) {
+        TypeArgumentCapture capture = captureAtPath(signature, path, argument);
+        if (capture == null || capture.invalid || !capture.exact || !owner.equals(capture.owner)
+                || capture.elementSignature() == null) {
+            throw new IllegalArgumentException("Generic signature does not contain an exact " + owner
+                    + " argument " + argument + " at nested path " + path);
+        }
+        try {
+            return Type.getType(capture.elementSignature());
+        } catch (RuntimeException failure) {
+            throw new IllegalArgumentException("Generic argument is not an exact JVM type", failure);
+        }
+    }
+
     private static void verifyArgument(String signature, int parameter, String owner, int argument, Type expected) {
         verifyArgument(signature, parameter, owner, argument, List.of(), expected);
     }
@@ -216,7 +230,7 @@ public final class GenericContainerSignatures {
         return captureType(current, argument);
     }
 
-    private static String methodTypeSignature(String signature, int parameter) {
+    public static String methodTypeSignature(String signature, int parameter) {
         final String[] selected = {null};
         final SignatureWriter[] writer = {null};
         SignatureVisitor method = new SignatureVisitor(Opcodes.ASM9) {
@@ -424,7 +438,7 @@ public final class GenericContainerSignatures {
             String oldValue = entry.getValue();
             String newValue = updated.get(entry.getKey());
             if (oldValue.equals(newValue)) continue;
-            if (oldValue.equals("Ljava/lang/Long;") && isExactObjectTypeSignature(newValue)) {
+            if (isExactObjectTypeSignature(oldValue) && isExactObjectTypeSignature(newValue)) {
                 GenericArgumentPosition position = entry.getKey();
                 changes.add(new ElementChange(parameter, position.owner(), position.argument(), position.path(),
                         Type.getType(oldValue), Type.getType(newValue)));

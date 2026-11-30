@@ -38,6 +38,13 @@ public final class RepresentationPlanApplier {
             case STORE_REFERENCE -> method.instructions.set(instruction,
                     new VarInsnNode(Opcodes.ASTORE, ((VarInsnNode) instruction).var));
             case CAST_REFERENCE -> ((TypeInsnNode) instruction).desc = representation.getInternalName();
+            case REPLACE_WRAPPER_UNBOXING -> {
+                MethodInsnNode call = (MethodInsnNode) instruction;
+                call.owner = helper.owner();
+                call.name = helper.name();
+                call.desc = helper.descriptor();
+            }
+            case REMOVE_PRIMITIVE_CONVERSION -> method.instructions.set(instruction, new InsnNode(Opcodes.NOP));
             case REMOVE_BOXING -> method.instructions.set(instruction, new InsnNode(Opcodes.NOP));
             case REPLACE_UNBOXING -> method.instructions.set(instruction, invoke(helper));
             case ENCODE_RETURN -> method.instructions.insertBefore(instruction, invoke(helper));

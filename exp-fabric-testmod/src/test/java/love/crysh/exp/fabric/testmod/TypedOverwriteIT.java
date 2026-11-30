@@ -89,6 +89,39 @@ class TypedOverwriteIT {
         result.contains("RESULT=42");
     }
 
+    @Test
+    void propagatesWidenedPrimitiveReturnIntoMapBackedContainerThroughRuntime() throws Exception {
+        Result result = launch(Map.of(
+                SUBJECT, """
+                        package love.crysh.exp;
+                        public final class Subject {
+                            public static int value(int first, int second) { return first + second; }
+                            public static Object run() {
+                                java.util.Map<String, Integer> inputs = java.util.Map.of("a", 2147483647, "b", 2147483647);
+                                java.util.List<Integer> results = new java.util.ArrayList<>();
+                                results.add(value(inputs.get("a"), inputs.get("b")));
+                                return (Integer) results.get(0);
+                            }
+                        }
+                        """,
+                "love.crysh.exp.Main", """
+                        package love.crysh.exp;
+                        public final class Main {
+                            public static void main(String[] args) {
+                                System.out.println("BUSINESS_EXECUTED");
+                                System.out.println("RESULT=" + Subject.run());
+                            }
+                        }
+                        """),
+                Map.of("SubjectMixin", mixin("SubjectMixin", 1000, """
+                        @love.crysh.mixinta.anno.TypedOverwrite(method="value(II)I")
+                        public static long value(long first, long second) { return first + second; }
+                        """)), List.of());
+
+        result.success();
+        result.contains("RESULT=4294967294");
+    }
+
     @TempDir
     Path temporary;
 

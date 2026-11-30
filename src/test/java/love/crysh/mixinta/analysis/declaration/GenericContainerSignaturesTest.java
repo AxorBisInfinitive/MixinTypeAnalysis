@@ -42,6 +42,16 @@ class GenericContainerSignaturesTest {
     }
 
     @Test
+    void reportsPrimitiveReturnWrapperChangesAsStructuredGenericEdits() {
+        String original = "Ljava/util/List<Ljava/lang/Integer;>;";
+        String rewritten = "Ljava/util/List<Ljava/lang/Long;>;";
+
+        assertEquals(List.of(new GenericContainerSignatures.ElementChange(-2, "java/util/List", 0, List.of(),
+                        Type.getObjectType("java/lang/Integer"), Type.getObjectType("java/lang/Long"))),
+                GenericContainerSignatures.typeChanges(original, rewritten));
+    }
+
+    @Test
     void distinguishesUnavailableReturnSignaturesFromUnsupportedShapes() {
         var missing = assertThrows(GenericContainerSignatures.SignatureUnavailableException.class,
                 () -> GenericContainerSignatures.returnedElement(null, Type.getObjectType("java/util/Queue")));

@@ -5,6 +5,9 @@ import love.crysh.mixinta.diagnostic.TypedOverwriteException;
 import love.crysh.mixinta.testsupport.BytecodeFixtures;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
@@ -17,6 +20,237 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class TypedReturnMigrationTest {
+    @ParameterizedTest
+    @ValueSource(strings = {"mixed-write", "narrow-read"})
+    void rejectsIncompatibleContainerWritesAndReads(String scenario) {
+        String body = scenario.equals("mixed-write") ? """
+                java.util.List<Integer> values = new java.util.ArrayList<>();
+                values.add(value());
+                values.add(2);
+                return (Integer) values.get(0);
+                """ : """
+                java.util.List<Integer> values = new java.util.ArrayList<>();
+                values.add(value());
+                int result = values.get(0);
+                return Integer.valueOf(result);
+                """;
+        var fixture = BytecodeFixtures.fixture("""
+                public static int value() { return 7; }
+                public static Object run() {
+                %s
+                }
+                """.formatted(body), """
+                @TypedOverwrite(method = "value()I")
+                public static long value() { return 4294967294L; }
+                """);
+
+        var failure = assertThrows(TypedOverwriteException.class, fixture::transform);
+
+        String expected = scenario.equals("mixed-write")
+                ? "PRIMITIVE_RETURN_CONTAINER_WRITE_CONFLICT" : "PRIMITIVE_RETURN_CONTAINER_READ_UNSUPPORTED";
+        assertTrue(failure.diagnostics().stream().anyMatch(diagnostic -> diagnostic.code().equals(expected)));
+    }
+
+    @Test
+    void rejectsPrimitiveContainerPropagationWhenWholeProgramContainerFlowFails() {
+        var fixture = BytecodeFixtures.fixture("""
+                public static int value() { return 7; }
+                public static Object run() {
+                    java.util.List<Integer> values = new java.util.ArrayList<>();
+                    values.add(value());
+                    return (Integer) values.get(0);
+                }
+                """, """
+                @TypedOverwrite(method = "value()I")
+                public static long value() { return 4294967294L; }
+                """);
+        ClassWriter malformed = new ClassWriter(0);
+        malformed.visit(Opcodes.V25, Opcodes.ACC_PUBLIC, "sample/Unrelated", null, "java/lang/Object", null);
+        var method = malformed.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "broken", "()V", null, null);
+        method.visitCode();
+        method.visitInsn(Opcodes.POP);
+        method.visitInsn(Opcodes.RETURN);
+        method.visitMaxs(1, 0);
+        method.visitEnd();
+        malformed.visitEnd();
+        fixture.originals().put("sample/Unrelated", malformed.toByteArray());
+
+        var failure = assertThrows(TypedOverwriteException.class, fixture::transform);
+
+        assertTrue(failure.diagnostics().stream().anyMatch(diagnostic ->
+                diagnostic.code().equals("UNRESOLVED_PRIMITIVE_RETURN_CONTAINER")
+                        && diagnostic.message().contains("method dataflow failed")));
+    }
+
+    @Test
+    void updatesPrivateHelperContainerSignaturesAndReads() throws Exception {
+        var fixture = BytecodeFixtures.fixture("""
+                public static int value() { return 7; }
+                private static Object consume(java.util.List<Integer> values) {
+                    return (Integer) values.get(0);
+                }
+                public static Object run() {
+                    java.util.List<Integer> values = new java.util.ArrayList<>();
+                    values.add(value());
+                    return consume(values);
+                }
+                """, """
+                @TypedOverwrite(method = "value()I")
+                public static long value() { return 4294967294L; }
+                """);
+
+        var output = fixture.transform();
+
+        BytecodeFixtures.verify(output);
+        Object result = BytecodeFixtures.loader(output).loadClass("sample.Subject").getMethod("run").invoke(null);
+        assertInstanceOf(Long.class, result);
+        assertEquals(4294967294L, result);
+        var subject = ClassFiles.read(output.get("sample/Subject"));
+        var consume = ClassFiles.findMethod(subject, "consume", "(Ljava/util/List;)Ljava/lang/Object;");
+        assertEquals("(Ljava/util/List<Ljava/lang/Long;>;)Ljava/lang/Object;", consume.signature);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"array-deque", "linked-list", "map-values", "map-values-iterator", "map-keys",
+            "map-entry-key", "map-entry-value", "list-unbox", "number-supertype"})
+    void propagatesWidenedReturnsAcrossContainerChannels(String scenario) throws Exception {
+        String body = switch (scenario) {
+            case "array-deque" -> """
+                    java.util.Queue<Integer> values = new java.util.ArrayDeque<>();
+                    values.add(value());
+                    return (Integer) values.peek();
+                    """;
+            case "linked-list" -> """
+                    java.util.Deque<Integer> values = new java.util.LinkedList<>();
+                    values.addFirst(value());
+                    return (Integer) values.removeLast();
+                    """;
+            case "map-values" -> """
+                    java.util.Map<String, Integer> values = new java.util.HashMap<>();
+                    values.put("key", value());
+                    return (Integer) values.get("key");
+                    """;
+            case "map-values-iterator" -> """
+                    java.util.Map<String, Integer> values = new java.util.HashMap<>();
+                    values.put("key", value());
+                    return (Integer) values.values().iterator().next();
+                    """;
+            case "map-keys" -> """
+                    java.util.Map<Integer, String> values = new java.util.HashMap<>();
+                    values.put(value(), "value");
+                    java.util.Set<Integer> keys = values.keySet();
+                    return (Integer) keys.iterator().next();
+                    """;
+            case "map-entry-key" -> """
+                    java.util.Map<Integer, String> values = new java.util.HashMap<>();
+                    values.put(value(), "value");
+                    java.util.Map.Entry<Integer, String> entry = values.entrySet().iterator().next();
+                    return (Integer) entry.getKey();
+                    """;
+            case "map-entry-value" -> """
+                    java.util.Map<String, Integer> values = new java.util.HashMap<>();
+                    values.put("key", value());
+                    java.util.Map.Entry<String, Integer> entry = values.entrySet().iterator().next();
+                    return (Integer) entry.getValue();
+                    """;
+            case "list-unbox" -> """
+                    java.util.List<Integer> values = new java.util.ArrayList<>();
+                    values.add(value());
+                    long result = values.get(0);
+                    return Long.valueOf(result);
+                    """;
+            case "number-supertype" -> """
+                    java.util.List<Number> values = new java.util.ArrayList<>();
+                    values.add(value());
+                    values.add(2);
+                    return values.get(0);
+                    """;
+            default -> throw new IllegalArgumentException(scenario);
+        };
+        var fixture = BytecodeFixtures.fixture("""
+                public static int value() { return 7; }
+                public static Object run() {
+                %s
+                }
+                """.formatted(body), """
+                @TypedOverwrite(method = "value()I")
+                public static long value() { return 4294967294L; }
+                """);
+
+        var output = fixture.transform();
+
+        BytecodeFixtures.verify(output);
+        Object result = BytecodeFixtures.loader(output).loadClass("sample.Subject").getMethod("run").invoke(null);
+        assertInstanceOf(Long.class, result);
+        assertEquals(4294967294L, result);
+        var subject = ClassFiles.read(output.get("sample/Subject"));
+        var run = ClassFiles.findMethod(subject, "run", "()Ljava/lang/Object;");
+        String expectedSignature = switch (scenario) {
+            case "array-deque" -> "Ljava/util/Queue<Ljava/lang/Long;>;";
+            case "linked-list" -> "Ljava/util/Deque<Ljava/lang/Long;>;";
+            case "map-values", "map-values-iterator", "map-entry-value" -> "Ljava/util/Map<Ljava/lang/String;Ljava/lang/Long;>;";
+            case "map-keys", "map-entry-key" -> "Ljava/util/Map<Ljava/lang/Long;Ljava/lang/String;>;";
+            case "list-unbox" -> "Ljava/util/List<Ljava/lang/Long;>;";
+            case "number-supertype" -> "Ljava/util/List<Ljava/lang/Number;>;";
+            default -> throw new IllegalArgumentException(scenario);
+        };
+        assertEquals(expectedSignature, run.localVariables.stream().filter(local -> local.name.equals("values"))
+                .findFirst().orElseThrow().signature);
+        if (scenario.equals("map-keys")) {
+            assertEquals("Ljava/util/Set<Ljava/lang/Long;>;", run.localVariables.stream()
+                    .filter(local -> local.name.equals("keys")).findFirst().orElseThrow().signature);
+        }
+        if (scenario.equals("map-entry-key")) {
+            assertEquals("Ljava/util/Map$Entry<Ljava/lang/Long;Ljava/lang/String;>;", run.localVariables.stream()
+                    .filter(local -> local.name.equals("entry")).findFirst().orElseThrow().signature);
+        }
+        if (!scenario.equals("number-supertype")) {
+            assertTrue(java.util.Arrays.stream(run.instructions.toArray()).anyMatch(instruction ->
+                    instruction instanceof org.objectweb.asm.tree.TypeInsnNode cast
+                            && cast.getOpcode() == Opcodes.CHECKCAST && cast.desc.equals("java/lang/Long")));
+        }
+        if (scenario.equals("list-unbox")) {
+            assertTrue(java.util.Arrays.stream(run.instructions.toArray()).noneMatch(instruction -> instruction.getOpcode() == Opcodes.I2L));
+            assertTrue(java.util.Arrays.stream(run.instructions.toArray()).anyMatch(instruction ->
+                    instruction instanceof MethodInsnNode call && call.owner.equals("java/lang/Long")
+                            && call.name.equals("longValue") && call.desc.equals("()J")));
+        }
+    }
+
+    @Test
+    void propagatesWidenedReturnThroughContainerStorageAndRead() throws Exception {
+        var fixture = BytecodeFixtures.fixture("""
+                public static int value() { return 2147483647; }
+                public static Object run() {
+                    java.util.List<Integer> values = new java.util.ArrayList<>();
+                    values.add(value());
+                    return (Integer) values.get(0);
+                }
+                """, """
+                @TypedOverwrite(method = "value()I")
+                public static long value() { return 4294967294L; }
+                """);
+
+        var output = fixture.transform();
+
+        BytecodeFixtures.verify(output);
+        Object result = BytecodeFixtures.loader(output).loadClass("sample.Subject").getMethod("run").invoke(null);
+        assertInstanceOf(Long.class, result);
+        assertEquals(4294967294L, result);
+        var subject = ClassFiles.read(output.get("sample/Subject"));
+        var run = ClassFiles.findMethod(subject, "run", "()Ljava/lang/Object;");
+        var values = run.localVariables.stream().filter(local -> local.name.equals("values")).findFirst().orElseThrow();
+        assertEquals("Ljava/util/List<Ljava/lang/Long;>;", values.signature);
+        boolean foundLongCast = false;
+        for (var instruction : run.instructions) {
+            if (instruction instanceof org.objectweb.asm.tree.TypeInsnNode cast && cast.getOpcode() == Opcodes.CHECKCAST) {
+                assertEquals("java/lang/Long", cast.desc);
+                foundLongCast = true;
+            }
+        }
+        assertTrue(foundLongCast);
+    }
+
     @Test
     void propagatesWidenedReturnThroughLocalAndPrimitiveBoxing() throws Exception {
         var fixture = BytecodeFixtures.fixture("""

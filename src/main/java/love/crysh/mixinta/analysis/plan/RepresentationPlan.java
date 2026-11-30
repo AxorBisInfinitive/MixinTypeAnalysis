@@ -51,6 +51,8 @@ public record RepresentationPlan(List<Edit> edits, List<Argument> arguments, Lis
         LOAD_REFERENCE(PlanAction.LOAD_REFERENCE),
         STORE_REFERENCE(PlanAction.STORE_REFERENCE),
         CAST_REFERENCE(PlanAction.CAST_REFERENCE),
+        REPLACE_WRAPPER_UNBOXING(PlanAction.REPLACE_WRAPPER_UNBOXING),
+        REMOVE_PRIMITIVE_CONVERSION(PlanAction.REMOVE_PRIMITIVE_CONVERSION),
         REMOVE_BOXING(PlanAction.REMOVE_BOXING),
         REPLACE_UNBOXING(PlanAction.REPLACE_UNBOXING),
         ENCODE_RETURN(PlanAction.ENCODE_RETURN),

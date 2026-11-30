@@ -24,7 +24,7 @@ public final class Main {
         int v2 = method1(inputs.get("c"), inputs.get("d"));
         results.add(v1);
         results.add(v2);
-        LOGGER.info("Results: {}", results);
+        LOGGER.info("Results: {}, {}", results.get(0), results.get(1));
     }
 
     private static int method1(int a, int b) {

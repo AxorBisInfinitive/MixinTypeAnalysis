@@ -5,6 +5,8 @@ public enum PlanAction {
     LOAD_REFERENCE("load-reference"),
     STORE_REFERENCE("store-reference"),
     CAST_REFERENCE("cast-reference"),
+    REPLACE_WRAPPER_UNBOXING("replace-wrapper-unboxing"),
+    REMOVE_PRIMITIVE_CONVERSION("remove-primitive-conversion"),
     REMOVE_BOXING("remove-boxing"),
     REPLACE_UNBOXING("replace-unboxing"),
     ENCODE_RETURN("encode-return"),
