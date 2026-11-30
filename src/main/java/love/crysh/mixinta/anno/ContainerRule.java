@@ -7,7 +7,7 @@ import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 
 /**
- * 在 ParameterMigration.rules 类中声明容器操作的完整行为契约。
+ * 在声明表示规则的 Mixin 类上描述容器操作的完整行为契约。
  * 目标实现须接受元素的新引用表示，保留对象身份、异常和访问顺序，并且只产生声明的存储效果。
  * ALLOCATE 创建各通道均为空的新存储，VIEW 返回与 receiver 共享通道的对象。
  * 分析器检查结构与派发覆盖，声明者负责方法体与契约一致。

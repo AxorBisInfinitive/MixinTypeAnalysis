@@ -20,170 +20,67 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.TreeSet;
 
 public final class RepresentationRuleReader {
     static final String RULE = "Llove/crysh/mixinta/anno/TypeRule;";
 
+    private record RuleSelection(String owner, List<RepresentationRule> rules, List<ContainerContract> containers) {
+    }
+
     private RepresentationRuleReader() {
+    }
+
+    public static boolean hasRules(ClassNode owner) {
+        return owner.methods.stream().anyMatch(method -> !ruleAnnotations(method).isEmpty());
     }
 
     /** 规则合并到目标前保存声明位置生成的 id，使独立规则 Mixin 可以自动发现。 */
     public static void assignRuleIds(ClassNode owner) {
         for (MethodNode method : owner.methods) {
-            AnnotationNode rule = ClassFiles.annotation(method.visibleAnnotations, RULE);
-            if (rule != null && ((String) ClassFiles.value(rule, "id", "")).isEmpty()) {
-                set(rule, "id", new MethodKey(owner.name, method.name, method.desc).toString());
+            List<AnnotationNode> rules = ruleAnnotations(method);
+            for (int index = 0; index < rules.size(); index++) {
+                AnnotationNode rule = rules.get(index);
+                if (((String) ClassFiles.value(rule, "id", "")).isEmpty()) {
+                    set(rule, "id", new MethodKey(owner.name, method.name, method.desc) + " rule=" + index);
+                }
             }
         }
     }
 
-    public static Set<String> requiredClasses(Map<String, byte[]> mixins) {
-        Set<String> names = new TreeSet<>();
-        for (byte[] bytes : mixins.values()) {
-            for (MethodNode method : ClassFiles.read(bytes).methods) {
-                AnnotationNode annotation = ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_OVERWRITE);
-                for (AnnotationNode parameter : parameters(annotation)) {
-                    Object value = ClassFiles.value(parameter, "rules", null);
-                    if (value instanceof Type type && type.getSort() == Type.OBJECT) {
-                        names.add(type.getInternalName());
-                    }
-                }
-                for (AnnotationNode returned : returns(annotation)) {
-                    Object value = ClassFiles.value(returned, "rules", null);
-                    if (value instanceof Type type && type.getSort() == Type.OBJECT) {
-                        names.add(type.getInternalName());
-                    }
-                }
-            }
-        }
-        return names;
-    }
-
-    public static List<RepresentationMigration> read(AnnotationNode annotation, MethodKey target, MethodNode implementation,
+    public static List<RepresentationMigration> read(MethodKey target, MethodNode implementation,
             String mixinOwner,
             Map<String, ClassNode> originals, Map<String, ClassNode> mixins, ClassHierarchy hierarchy,
             List<Diagnostic> diagnostics, Map<String, List<String>> effectiveTargets) {
         List<RepresentationMigration> result = new ArrayList<>();
-        Set<Integer> claimed = new HashSet<>();
         Map<String, List<ContainerContract>> containerRules = new java.util.HashMap<>();
         Type[] before = Type.getArgumentTypes(target.descriptor());
         Type[] after = Type.getArgumentTypes(implementation.desc);
-        for (AnnotationNode declaration : parameters(annotation)) {
-            int parameter = (int) ClassFiles.value(declaration, "parameter", -1);
-            try {
-                if (parameter < 0 || parameter >= before.length || parameter >= after.length || !claimed.add(parameter)) {
-                    throw new IllegalArgumentException("Invalid or duplicate parameter=" + parameter);
-                }
+        if (before.length == after.length) {
+            String binding = declarationKey(mixinOwner, implementation);
+            for (int parameter = 0; parameter < before.length; parameter++) {
                 if (!before[parameter].equals(Type.LONG_TYPE) || after[parameter].getSort() != Type.OBJECT) {
-                    throw new IllegalArgumentException("Representation migration requires long -> object");
+                    continue;
                 }
-                Type ruleType = (Type) ClassFiles.value(declaration, "rules", null);
-                if (ruleType == null || ruleType.getSort() != Type.OBJECT) {
-                    throw new IllegalArgumentException("Missing rules class");
+                try {
+                    RuleSelection selection = selectLocalRules(mixinOwner, implementation, target, binding, after[parameter],
+                            mixins, hierarchy, effectiveTargets, diagnostics, containerRules);
+                    result.add(new RepresentationMigration(target + " parameter=" + parameter, target, parameter,
+                            after[parameter], selection.owner(), selection.rules(), selection.containers(), null, null,
+                            new MethodKey(mixinOwner, implementation.name, implementation.desc),
+                            MigrationKind.PARAMETER, before[parameter]));
+                } catch (RuntimeException failure) {
+                    diagnostics.add(new Diagnostic("INVALID_REPRESENTATION_RULE", target, -1, parameter,
+                            failure.getMessage()));
                 }
-                String owner = ruleType.getInternalName();
-                ClassNode ruleClass = mixins.get(owner);
-                String mergedOwner = null;
-                if (ruleClass != null) {
-                    AnnotationNode mixin = ClassFiles.annotation(ruleClass.invisibleAnnotations, MixinAnnotations.MIXIN);
-                    List<?> targets = (List<?>) ClassFiles.value(mixin, "value", List.of());
-                    List<?> strings = (List<?>) ClassFiles.value(mixin, "targets", List.of());
-                    boolean matches = effectiveTargets != null
-                            ? effectiveTargets.getOrDefault(owner, List.of()).equals(List.of(target.owner()))
-                            : targets.size() + strings.size() == 1
-                            && (targets.size() == 1 && ((Type) targets.getFirst()).getInternalName().equals(target.owner())
-                            || strings.size() == 1 && strings.getFirst().toString().replace('.', '/').equals(target.owner()));
-                    if (!matches) {
-                        throw new IllegalArgumentException("Rules Mixin must have the same single target " + target.owner());
-                    }
-                    mergedOwner = target.owner();
-                } else {
-                    ruleClass = originals.containsKey(owner) ? originals.get(owner) : hierarchy.get(owner);
-                    if ((ruleClass.access & Opcodes.ACC_PUBLIC) == 0) {
-                        throw new IllegalArgumentException("Rules class must be public " + owner);
-                    }
-                }
-                String id = (String) ClassFiles.value(declaration, "id", "");
-                if (id.isEmpty()) {
-                    id = target + " parameter=" + parameter;
-                }
-                Type representation = after[parameter];
-                List<RepresentationRule> rules = new ArrayList<>();
-                Set<String> ids = new HashSet<>();
-                assignRuleIds(ruleClass);
-                for (MethodNode helper : ruleClass.methods) {
-                    AnnotationNode rule = ClassFiles.annotation(helper.visibleAnnotations, RULE);
-                    if (rule == null) {
-                        continue;
-                    }
-                    MethodKey key = new MethodKey(owner, helper.name, helper.desc);
-                    String ruleId = (String) ClassFiles.value(rule, "id", "");
-                    int version = (int) ClassFiles.value(rule, "version", 1);
-                    if (version < 1 || !ids.add(ruleId)) {
-                        throw new IllegalArgumentException("Invalid version or duplicate rule id=" + ruleId);
-                    }
-                    if ((helper.access & Opcodes.ACC_STATIC) == 0
-                            || (helper.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) {
-                        throw new IllegalArgumentException("Rule helper must be static and implemented " + key);
-                    }
-                    TypeRule.Kind kind = TypeRule.Kind.valueOf(enumValue(rule, "value", ""));
-                    TypeRule.Binding binding = TypeRule.Binding.valueOf(enumValue(rule, "binding", "RECEIVER"));
-                    int boundParameter = (int) ClassFiles.value(rule, "parameter", 0);
-                    MethodKey source = null;
-                    Type boundType = representation;
-                    if (kind == TypeRule.Kind.SOURCE) {
-                        source = symbol((String) ClassFiles.value(rule, "method", ""));
-                        MethodKey resolved = hierarchy.resolve(source.owner(), source.name(), source.descriptor());
-                        if (resolved == null) {
-                            throw new IllegalArgumentException("Missing source method " + source);
-                        }
-                        MethodNode sourceMethod = ClassFiles.findMethod(hierarchy.get(resolved.owner()), resolved.name(), resolved.descriptor());
-                        if (!Type.getReturnType(source.descriptor()).equals(Type.LONG_TYPE)) {
-                            throw new IllegalArgumentException("Source must return long " + source);
-                        }
-                        if (binding == TypeRule.Binding.RECEIVER) {
-                            if ((sourceMethod.access & Opcodes.ACC_STATIC) != 0) {
-                                throw new IllegalArgumentException("Static source has no receiver " + source);
-                            }
-                            boundType = Type.getObjectType(source.owner());
-                        } else {
-                            Type[] arguments = Type.getArgumentTypes(source.descriptor());
-                            if (boundParameter < 0 || boundParameter >= arguments.length) {
-                                throw new IllegalArgumentException("Invalid source parameter " + source);
-                            }
-                            boundType = arguments[boundParameter];
-                        }
-                    }
-                    Type returned = kind == TypeRule.Kind.ENCODE ? Type.LONG_TYPE : representation;
-                    if (!helper.desc.equals(Type.getMethodDescriptor(returned, boundType))) {
-                        throw new IllegalArgumentException("Invalid rule helper descriptor " + key);
-                    }
-                    rules.add(new RepresentationRule(ruleId, version, kind, source, key, binding, boundParameter, mergedOwner));
-                }
-                rules.sort(java.util.Comparator.comparing(RepresentationRule::id));
-                List<ContainerContract> containers = containerRules.get(owner);
-                if (containers == null) {
-                    containers = ContainerRuleReader.read(ruleClass, hierarchy, target, -1, diagnostics);
-                    containerRules.put(owner, containers);
-                }
-                result.add(new RepresentationMigration(id, target, parameter, representation, owner, rules,
-                        containers, null, null, new MethodKey(mixinOwner, implementation.name, implementation.desc),
-                        MigrationKind.PARAMETER, before[parameter]));
-            } catch (RuntimeException failure) {
-                diagnostics.add(new Diagnostic("INVALID_REPRESENTATION_RULE", target, -1, parameter, failure.getMessage()));
             }
         }
-        List<AnnotationNode> returnDeclarations = returns(annotation);
         Type originalReturn = Type.getReturnType(target.descriptor());
         Type implementationReturn = Type.getReturnType(implementation.desc);
         boolean returnValue = !originalReturn.equals(implementationReturn);
-        if (returnDeclarations.size() > 1) {
-            diagnostics.add(new Diagnostic(returnValue ? "INVALID_RETURN_VALUE_MIGRATION" : "INVALID_RETURN_CONTAINER_MIGRATION",
-                    target, -1, -1, "At most one return migration is supported"));
-            return result;
-        }
-        for (AnnotationNode declaration : returnDeclarations) {
+        boolean inferredReturn = originalReturn.equals(Type.LONG_TYPE)
+                && implementationReturn.getSort() == Type.OBJECT
+                || hasGenericReturnMigration(originals, target, implementation, mixinOwner, originalReturn, implementationReturn);
+        if (inferredReturn) {
             MethodKey implementationMethod = new MethodKey(mixinOwner, implementation.name, implementation.desc);
             var position = originalReturn.getSort() == Type.OBJECT
                     ? love.crysh.mixinta.model.SignaturePosition.methodReturn(target, originalReturn.getInternalName(), 0)
@@ -195,34 +92,16 @@ public final class RepresentationRuleReader {
                     if (!originalReturn.equals(Type.LONG_TYPE) || implementationReturn.getSort() != Type.OBJECT) {
                         throw new IllegalArgumentException("Return value representation requires long -> object");
                     }
-                    Type ruleType = (Type) ClassFiles.value(declaration, "rules", null);
-                    if (ruleType == null || ruleType.getSort() != Type.OBJECT) {
-                        throw new IllegalArgumentException("Missing return rules class");
-                    }
-                    String owner = ruleType.getInternalName();
-                    ClassNode ruleClass = mixins.get(owner);
-                    String mergedOwner = null;
-                    if (ruleClass != null) {
-                        if (!ruleTargets(ruleClass, owner, target.owner(), effectiveTargets)) {
-                            throw new IllegalArgumentException("Return rules Mixin must have the same single target " + target.owner());
-                        }
-                        mergedOwner = target.owner();
-                    } else {
-                        ruleClass = originals.containsKey(owner) ? originals.get(owner) : hierarchy.get(owner);
-                        if ((ruleClass.access & Opcodes.ACC_PUBLIC) == 0) {
-                            throw new IllegalArgumentException("Return rules class must be public " + owner);
-                        }
-                    }
-                    String id = (String) ClassFiles.value(declaration, "id", "");
-                    if (id.isEmpty()) id = target + " return value";
-                    List<RepresentationRule> rules = readRules(ruleClass, owner, mergedOwner, target, implementationReturn, hierarchy);
-                    ClassNode resolvedRuleClass = ruleClass;
-                    List<ContainerContract> contracts = containerRules.computeIfAbsent(owner,
-                            ignored -> ContainerRuleReader.read(resolvedRuleClass, hierarchy, target, -1, diagnostics));
+                    RuleSelection selection = selectLocalRules(mixinOwner, implementation, target, declarationKey(mixinOwner, implementation), implementationReturn,
+                            mixins, hierarchy, effectiveTargets, diagnostics, containerRules);
+                    String owner = selection.owner();
+                    String id = target + " return value";
+                    List<RepresentationRule> rules = selection.rules();
+                    List<ContainerContract> contracts = selection.containers();
                     result.add(new RepresentationMigration(id, target, -1, implementationReturn, owner, rules, contracts,
                             null, GenericContainerSignatures.remapMixinOwner(implementation.signature, mixinOwner, target.owner()),
                             implementationMethod, MigrationKind.RETURN_VALUE, originalReturn));
-                    continue;
+                    return result;
                 }
                 if (originalReturn.getSort() != Type.OBJECT
                         || !isSupportedSequence(originalReturn.getInternalName())) {
@@ -258,37 +137,12 @@ public final class RepresentationRuleReader {
                     throw new IllegalArgumentException("Return container owner is not a supported sequential container "
                             + originalContainer.owner());
                 }
-                Type ruleType = (Type) ClassFiles.value(declaration, "rules", null);
-                if (ruleType == null || ruleType.getSort() != Type.OBJECT) {
-                    throw new IllegalArgumentException("Missing return rules class");
-                }
-                String owner = ruleType.getInternalName();
-                ClassNode ruleClass = mixins.get(owner);
-                String mergedOwner = null;
-                if (ruleClass != null) {
-                    AnnotationNode mixin = ClassFiles.annotation(ruleClass.invisibleAnnotations, MixinAnnotations.MIXIN);
-                    List<?> targets = (List<?>) ClassFiles.value(mixin, "value", List.of());
-                    List<?> strings = (List<?>) ClassFiles.value(mixin, "targets", List.of());
-                    boolean matches = effectiveTargets != null
-                            ? effectiveTargets.getOrDefault(owner, List.of()).equals(List.of(target.owner()))
-                            : targets.size() + strings.size() == 1
-                            && (targets.size() == 1 && ((Type) targets.getFirst()).getInternalName().equals(target.owner())
-                            || strings.size() == 1 && strings.getFirst().toString().replace('.', '/').equals(target.owner()));
-                    if (!matches) throw new IllegalArgumentException("Return rules Mixin must have the same single target " + target.owner());
-                    mergedOwner = target.owner();
-                } else {
-                    ruleClass = originals.containsKey(owner) ? originals.get(owner) : hierarchy.get(owner);
-                    if ((ruleClass.access & Opcodes.ACC_PUBLIC) == 0) {
-                        throw new IllegalArgumentException("Return rules class must be public " + owner);
-                    }
-                }
-                String id = (String) ClassFiles.value(declaration, "id", "");
-                if (id.isEmpty()) id = target + " return";
-                List<RepresentationRule> rules = readRules(ruleClass, owner, mergedOwner, target,
-                        implementationContainer.element(), hierarchy);
-                ClassNode resolvedRuleClass = ruleClass;
-                List<ContainerContract> contracts = containerRules.computeIfAbsent(owner,
-                        ignored -> ContainerRuleReader.read(resolvedRuleClass, hierarchy, target, -1, diagnostics));
+                RuleSelection selection = selectLocalRules(mixinOwner, implementation, target, declarationKey(mixinOwner, implementation), implementationContainer.element(),
+                        mixins, hierarchy, effectiveTargets, diagnostics, containerRules);
+                String owner = selection.owner();
+                String id = target + " return";
+                List<RepresentationRule> rules = selection.rules();
+                List<ContainerContract> contracts = selection.containers();
                 result.add(new RepresentationMigration(id, target, -1, implementationContainer.element(), owner,
                         rules, contracts, originalSignature, implementationSignature,
                         new MethodKey(mixinOwner, implementation.name, implementation.desc),
@@ -305,12 +159,11 @@ public final class RepresentationRuleReader {
                                 "", "", List.of(), source, -1)));
             } catch (RuntimeException failure) {
                 if (returnValue) {
-                    String id = (String) ClassFiles.value(declaration, "id", "");
-                    if (id.isEmpty()) id = target + " return value";
+                    String id = target + " return value";
                     diagnostics.add(new Diagnostic("INVALID_RETURN_VALUE_MIGRATION", target, -1, -1, failure.getMessage())
                             .withMigrations(List.of(new MigrationRequirement(id, target, -1,
                                     implementationReturn.getDescriptor(), List.of(), List.of(), MigrationKind.RETURN_VALUE))));
-                    continue;
+                    return result;
                 }
                 String originalType = originalContainer == null ? "" : originalContainer.element().getDescriptor();
                 String targetType = implementationContainer == null ? "" : implementationContainer.element().getDescriptor();
@@ -337,51 +190,159 @@ public final class RepresentationRuleReader {
                 || names.size() == 1 && names.getFirst().toString().replace('.', '/').equals(target));
     }
 
+    private static String declarationKey(String mixinOwner, MethodNode implementation) {
+        return mixinOwner.replace('/', '.') + "." + implementation.name + implementation.desc;
+    }
+
+    private static RuleSelection selectLocalRules(String mixinOwner, MethodNode implementation, MethodKey target, String declarationKey,
+            Type representation, Map<String, ClassNode> mixins, ClassHierarchy hierarchy,
+            Map<String, List<String>> effectiveTargets, List<Diagnostic> diagnostics,
+            Map<String, List<ContainerContract>> containerRules) {
+        List<RepresentationRule> selected = new ArrayList<>();
+        List<ContainerContract> containers = new ArrayList<>();
+        List<ClassNode> selectedClasses = new ArrayList<>();
+        selectedClasses.add(mixins.get(mixinOwner));
+        for (ClassNode ruleClass : mixins.values()) {
+            boolean local = ruleClass.name.equals(mixinOwner)
+                    && hasUniqueLocalBinding(ruleClass, implementation, target, representation);
+            String mergedOwner = target.owner();
+            List<RepresentationRule> matches = readRules(ruleClass, ruleClass.name, mergedOwner,
+                    representation, hierarchy, declarationKey, local);
+            if (!matches.isEmpty()) {
+                if (!ruleTargets(ruleClass, ruleClass.name, target.owner(), effectiveTargets)) {
+                    diagnostics.add(new Diagnostic("TYPED_OVERWRITE_RULE_TARGET_MISMATCH", target, -1, -1,
+                            "Rule Mixin " + ruleClass.name + " does not target " + target.owner()));
+                    continue;
+                }
+                selected.addAll(matches);
+                if (!ruleClass.name.equals(mixinOwner)) selectedClasses.add(ruleClass);
+            }
+        }
+        for (ClassNode ruleClass : selectedClasses) {
+            containers.addAll(containerRules.computeIfAbsent(ruleClass.name,
+                    ignored -> ContainerRuleReader.read(ruleClass, hierarchy, target, -1, diagnostics)));
+        }
+        return new RuleSelection(mixinOwner, selected, containers);
+    }
+
+    private static boolean hasUniqueLocalBinding(ClassNode mixin, MethodNode implementation, MethodKey target,
+            Type representation) {
+        String current = declarationKey(mixin.name, implementation);
+        List<String> candidates = new ArrayList<>();
+        for (MethodNode method : mixin.methods) {
+            if (ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_OVERWRITE) == null) continue;
+            AnnotationNode annotation = ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_OVERWRITE);
+            String selector = (String) ClassFiles.value(annotation, "method", "");
+            int separator = selector.indexOf('(');
+            String name = separator < 0 ? method.name : selector.substring(0, separator);
+            String descriptor = separator < 0 ? method.desc : selector.substring(separator);
+            if (!name.equals(target.name()) || !descriptor.equals(target.descriptor())) continue;
+            Type[] parameters = Type.getArgumentTypes(method.desc);
+            boolean descriptorContainsRepresentation = java.util.Arrays.stream(parameters).anyMatch(representation::equals)
+                    || Type.getReturnType(method.desc).equals(representation);
+            boolean genericSignatureContainsRepresentation = method.signature != null
+                    && method.signature.contains(representation.getDescriptor());
+            if (descriptorContainsRepresentation || genericSignatureContainsRepresentation) {
+                candidates.add(declarationKey(mixin.name, method));
+            }
+        }
+        return candidates.size() == 1 && candidates.getFirst().equals(current);
+    }
+
+    private static boolean hasGenericReturnMigration(Map<String, ClassNode> originals, MethodKey target,
+            MethodNode implementation, String mixinOwner, Type originalReturn, Type implementationReturn) {
+        if (originalReturn.getSort() != Type.OBJECT || !implementationReturn.equals(originalReturn)
+                || !isSupportedSequence(originalReturn.getInternalName())) {
+            return false;
+        }
+        ClassNode originalClass = originals.get(target.owner());
+        MethodNode original = originalClass == null ? null
+                : ClassFiles.findMethod(originalClass, target.name(), target.descriptor());
+        if (original == null || original.signature == null && implementation.signature == null) return false;
+        if (original.signature == null || implementation.signature == null) return true;
+        try {
+            return !java.util.Objects.equals(
+                    GenericContainerSignatures.methodTypeSignature(original.signature, -1),
+                    GenericContainerSignatures.methodTypeSignature(GenericContainerSignatures.remapMixinOwner(
+                            implementation.signature, mixinOwner, target.owner()), -1));
+        } catch (RuntimeException invalidSignature) {
+            return true;
+        }
+    }
+
     private static List<RepresentationRule> readRules(ClassNode ruleClass, String owner, String mergedOwner,
-            MethodKey target, Type representation, ClassHierarchy hierarchy) {
+            Type representation, ClassHierarchy hierarchy, String bindingKey,
+            boolean allowUnbound) {
         List<RepresentationRule> rules = new ArrayList<>();
         Set<String> ids = new HashSet<>();
         assignRuleIds(ruleClass);
         for (MethodNode helper : ruleClass.methods) {
-            AnnotationNode rule = ClassFiles.annotation(helper.visibleAnnotations, RULE);
-            if (rule == null) continue;
-            MethodKey key = new MethodKey(owner, helper.name, helper.desc);
-            String id = (String) ClassFiles.value(rule, "id", "");
-            int version = (int) ClassFiles.value(rule, "version", 1);
-            if (version < 1 || !ids.add(id)) throw new IllegalArgumentException("Invalid version or duplicate rule id=" + id);
-            if ((helper.access & Opcodes.ACC_STATIC) == 0 || (helper.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) {
-                throw new IllegalArgumentException("Rule helper must be static and implemented " + key);
-            }
-            TypeRule.Kind kind = TypeRule.Kind.valueOf(enumValue(rule, "value", ""));
-            TypeRule.Binding binding = TypeRule.Binding.valueOf(enumValue(rule, "binding", "RECEIVER"));
-            int parameter = (int) ClassFiles.value(rule, "parameter", 0);
-            MethodKey source = null;
-            Type boundType = representation;
-            if (kind == TypeRule.Kind.SOURCE) {
-                source = symbol((String) ClassFiles.value(rule, "method", ""));
-                MethodKey resolved = hierarchy.resolve(source.owner(), source.name(), source.descriptor());
-                if (resolved == null) throw new IllegalArgumentException("Missing source method " + source);
-                MethodNode sourceMethod = ClassFiles.findMethod(hierarchy.get(resolved.owner()), resolved.name(), resolved.descriptor());
-                if (!Type.getReturnType(source.descriptor()).equals(Type.LONG_TYPE)) {
-                    throw new IllegalArgumentException("Source must return long " + source);
+            List<AnnotationNode> helperRules = ruleAnnotations(helper);
+            if (helperRules.isEmpty()) continue;
+            for (AnnotationNode rule : helperRules) {
+                if (bindingKey != null) {
+                    String declaredBinding = (String) ClassFiles.value(rule, "overwrite", "");
+                    if (declaredBinding.isEmpty() ? !allowUnbound : !declaredBinding.equals(bindingKey)) continue;
                 }
-                if (binding == TypeRule.Binding.RECEIVER) {
-                    if ((sourceMethod.access & Opcodes.ACC_STATIC) != 0) throw new IllegalArgumentException("Static source has no receiver " + source);
-                    boundType = Type.getObjectType(source.owner());
-                } else {
-                    Type[] arguments = Type.getArgumentTypes(source.descriptor());
-                    if (parameter < 0 || parameter >= arguments.length) throw new IllegalArgumentException("Invalid source parameter " + source);
-                    boundType = arguments[parameter];
+                if (!helperCompatible(helper, rule, representation)) continue;
+                MethodKey key = new MethodKey(owner, helper.name, helper.desc);
+                String id = (String) ClassFiles.value(rule, "id", "");
+                int version = (int) ClassFiles.value(rule, "version", 1);
+                if (version < 1 || !ids.add(id)) throw new IllegalArgumentException("Invalid version or duplicate rule id=" + id);
+                if ((helper.access & Opcodes.ACC_STATIC) == 0 || (helper.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) {
+                    throw new IllegalArgumentException("Rule helper must be static and implemented " + key);
                 }
+                TypeRule.Kind kind = TypeRule.Kind.valueOf(enumValue(rule, "value", ""));
+                TypeRule.Binding binding = TypeRule.Binding.valueOf(enumValue(rule, "binding", "RECEIVER"));
+                int parameter = (int) ClassFiles.value(rule, "parameter", 0);
+                MethodKey source = null;
+                Type boundType = representation;
+                if (kind == TypeRule.Kind.SOURCE) {
+                    source = symbol((String) ClassFiles.value(rule, "method", ""));
+                    MethodKey resolved = hierarchy.resolve(source.owner(), source.name(), source.descriptor());
+                    if (resolved == null) throw new IllegalArgumentException("Missing source method " + source);
+                    MethodNode sourceMethod = ClassFiles.findMethod(hierarchy.get(resolved.owner()), resolved.name(), resolved.descriptor());
+                    if (!Type.getReturnType(source.descriptor()).equals(Type.LONG_TYPE)) {
+                        throw new IllegalArgumentException("Source must return long " + source);
+                    }
+                    if (binding == TypeRule.Binding.RECEIVER) {
+                        if ((sourceMethod.access & Opcodes.ACC_STATIC) != 0) throw new IllegalArgumentException("Static source has no receiver " + source);
+                        boundType = Type.getObjectType(source.owner());
+                    } else {
+                        Type[] arguments = Type.getArgumentTypes(source.descriptor());
+                        if (parameter < 0 || parameter >= arguments.length) throw new IllegalArgumentException("Invalid source parameter " + source);
+                        boundType = arguments[parameter];
+                    }
+                }
+                Type returned = kind == TypeRule.Kind.ENCODE ? Type.LONG_TYPE : representation;
+                if (!helper.desc.equals(Type.getMethodDescriptor(returned, boundType))) {
+                    throw new IllegalArgumentException("Invalid rule helper descriptor " + key);
+                }
+                rules.add(new RepresentationRule(id, version, kind, source, key, binding, parameter, mergedOwner));
             }
-            Type returned = kind == TypeRule.Kind.ENCODE ? Type.LONG_TYPE : representation;
-            if (!helper.desc.equals(Type.getMethodDescriptor(returned, boundType))) {
-                throw new IllegalArgumentException("Invalid rule helper descriptor " + key);
-            }
-            rules.add(new RepresentationRule(id, version, kind, source, key, binding, parameter, mergedOwner));
         }
         rules.sort(java.util.Comparator.comparing(RepresentationRule::id));
         return rules;
+    }
+
+    private static List<AnnotationNode> ruleAnnotations(MethodNode helper) {
+        List<AnnotationNode> rules = new ArrayList<>();
+        AnnotationNode single = ClassFiles.annotation(helper.visibleAnnotations, RULE);
+        if (single != null) rules.add(single);
+        AnnotationNode repeated = ClassFiles.annotation(helper.visibleAnnotations, "Llove/crysh/mixinta/anno/TypeRule$List;");
+        if (repeated != null && ClassFiles.value(repeated, "value", List.of()) instanceof List<?> values) {
+            values.forEach(value -> rules.add((AnnotationNode) value));
+        }
+        return rules;
+    }
+
+    private static boolean helperCompatible(MethodNode helper, AnnotationNode rule, Type representation) {
+        Type[] arguments = Type.getArgumentTypes(helper.desc);
+        if (arguments.length != 1) return false;
+        String kind = enumValue(rule, "value", "");
+        return kind.equals("ENCODE") ? arguments[0].equals(representation)
+                && Type.getReturnType(helper.desc).equals(Type.LONG_TYPE)
+                : Type.getReturnType(helper.desc).equals(representation);
     }
 
     private static boolean isSupportedSequence(String owner) {
@@ -400,9 +361,9 @@ public final class RepresentationRuleReader {
                 if (rule.mergedOwner() == null) {
                     return method.name.equals(rule.helper().name()) && method.desc.equals(rule.helper().descriptor());
                 }
-                AnnotationNode annotation = ClassFiles.annotation(method.visibleAnnotations, RULE);
-                return annotation != null && rule.id().equals(ClassFiles.value(annotation, "id", ""))
-                        && rule.version() == (int) ClassFiles.value(annotation, "version", 1)
+                return ruleAnnotations(method).stream().anyMatch(annotation ->
+                        rule.id().equals(ClassFiles.value(annotation, "id", ""))
+                                && rule.version() == (int) ClassFiles.value(annotation, "version", 1))
                         && method.desc.equals(rule.helper().descriptor());
             }).toList();
             if (matches.size() != 1 || (matches.getFirst().access & Opcodes.ACC_STATIC) == 0) {
@@ -417,20 +378,6 @@ public final class RepresentationRuleReader {
         return new RepresentationMigration(migration.id(), migration.target(), migration.parameter(), migration.representation(),
                 migration.rulesOwner(), rules, migration.containers(), migration.originalSignature(),
                 migration.implementationSignature(), migration.implementationMethod(), migration.kind(), migration.originalType());
-    }
-
-    private static List<AnnotationNode> parameters(AnnotationNode annotation) {
-        Object value = ClassFiles.value(annotation, "parameters", List.of());
-        if (!(value instanceof List<?> list)) {
-            throw new IllegalArgumentException("Invalid parameter declarations");
-        }
-        return list.stream().map(AnnotationNode.class::cast).toList();
-    }
-
-    private static List<AnnotationNode> returns(AnnotationNode annotation) {
-        Object value = annotation == null ? List.of() : ClassFiles.value(annotation, "returns", List.of());
-        if (!(value instanceof List<?> list)) throw new IllegalArgumentException("Invalid return declarations");
-        return list.stream().map(AnnotationNode.class::cast).toList();
     }
 
     private static String enumValue(AnnotationNode annotation, String name, String fallback) {

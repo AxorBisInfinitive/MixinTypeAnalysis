@@ -20,19 +20,14 @@ class TypedBatchDiagnosticAggregationTest {
                     return lookup(12L) + divide.applyAsInt(12, 3);
                 }
                 """, """
-                @TypedOverwrite(method="lookup(J)I", parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0, rules=sample.Rules.class))
+                @TypedOverwrite(method="lookup(J)I")
                 public static int lookup(sample.BlockPos pos) { return 12; }
+                @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,
+                    method="sample.BlockPos.value()J")
+                public static sample.BlockPos keep(sample.BlockPos pos) { return pos; }
                 @TypedOverwrite
                 public static int div(double a, double b) { return (int) (a / b); }
-                """, Map.of(
-                        "sample.BlockPos", "package sample; public record BlockPos(long value) { }",
-                        "sample.Rules", """
-                                package sample;
-                                public class Rules {
-                                    @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE, method="sample.BlockPos.value()J")
-                                    public static BlockPos keep(BlockPos pos) { return pos; }
-                                }
-                                """));
+                """, Map.of("sample.BlockPos", "package sample; public record BlockPos(long value) { }"));
         var preparation = fixture.prepare();
         var input = BytecodeFixtures.mergeForCoreTest(fixture, preparation);
 

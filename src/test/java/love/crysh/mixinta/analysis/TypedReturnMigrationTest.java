@@ -414,9 +414,7 @@ class TypedReturnMigrationTest {
                         package sample;
                         @org.spongepowered.asm.mixin.Mixin(value = Subject.class, remap = false)
                         public class SubjectMixin {
-                            @love.crysh.mixinta.anno.TypedOverwrite(method = "value(J)I", parameters = {
-                                @love.crysh.mixinta.anno.ParameterMigration(parameter = 0, rules = SubjectMixin.class)
-                            })
+                            @love.crysh.mixinta.anno.TypedOverwrite(method = "value(J)I")
                             public static long value(Pos position) { return position.value(); }
 
                             @love.crysh.mixinta.anno.TypeRule(

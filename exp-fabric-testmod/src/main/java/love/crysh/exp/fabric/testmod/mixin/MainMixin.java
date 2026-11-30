@@ -6,8 +6,6 @@ import org.spongepowered.asm.mixin.Mixin;
 
 import love.crysh.exp.Main;
 import love.crysh.exp.Main.BlockPos;
-import love.crysh.mixinta.anno.ParameterMigration;
-import love.crysh.mixinta.anno.ReturnMigration;
 import love.crysh.mixinta.anno.TypedOverwrite;
 import love.crysh.mixinta.anno.TypeRule;
 
@@ -15,12 +13,7 @@ import love.crysh.mixinta.anno.TypeRule;
 public class MainMixin {
 
     @TypedOverwrite(
-            method = "add(JJ)J",
-            parameters = {
-                    @ParameterMigration(parameter = 0, rules = MainMixin.class),
-                    @ParameterMigration(parameter = 1, rules = MainMixin.class)
-            },
-            returns = @ReturnMigration(rules = MainMixin.class)
+            method = "add(JJ)J"
     )
     private static BlockPos add(BlockPos a, BlockPos b) {
         return new BlockPos(
@@ -31,19 +24,23 @@ public class MainMixin {
     }
 
     @TypedOverwrite(
-            method = "format(J)Ljava/lang/String;",
-            parameters = @ParameterMigration(parameter = 0, rules = MainMixin.class)
+            method = "format(J)Ljava/lang/String;"
     )
     private static String format(BlockPos value) {
         return value.toString();
     }
 
-    @TypeRule(value = TypeRule.Kind.SOURCE, method = "love.crysh.exp.Main$BlockPos.asLong()J")
+    @TypeRule(value = TypeRule.Kind.SOURCE,
+            overwrite = "love.crysh.exp.fabric.testmod.mixin.MainMixin.add(Llove/crysh/exp/Main$BlockPos;Llove/crysh/exp/Main$BlockPos;)Llove/crysh/exp/Main$BlockPos;",
+            method = "love.crysh.exp.Main$BlockPos.asLong()J")
     private static BlockPos keep(BlockPos value) {
         return value;
     }
 
-    @TypeRule(TypeRule.Kind.READ)
+    @TypeRule(value = TypeRule.Kind.READ,
+            overwrite = "love.crysh.exp.fabric.testmod.mixin.MainMixin.add(Llove/crysh/exp/Main$BlockPos;Llove/crysh/exp/Main$BlockPos;)Llove/crysh/exp/Main$BlockPos;")
+    @TypeRule(value = TypeRule.Kind.READ,
+            overwrite = "love.crysh.exp.fabric.testmod.mixin.MainMixin.format(Llove/crysh/exp/Main$BlockPos;)Ljava/lang/String;")
     private static BlockPos read(BlockPos value) {
         return Objects.requireNonNull(value);
     }

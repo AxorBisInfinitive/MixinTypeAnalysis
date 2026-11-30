@@ -212,7 +212,7 @@ class TypedContainerCallGraphTest {
                     return result + lookup(q.poll());
                 }
                 """, """
-                @TypedOverwrite(method="lookup(J)I", parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0, rules=SubjectMixin.class))
+                @TypedOverwrite(method="lookup(J)I")
                 public static int lookup(BlockPos value) { return (int)value.value(); }
                 @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE, method="sample.BlockPos.asLong()J")
                 private static BlockPos keep(BlockPos value) { return value; }
@@ -286,7 +286,7 @@ class TypedContainerCallGraphTest {
                     return result + lookup(q.peek()) + other.Worker.oldRead(q);
                 }
                 """, """
-                @TypedOverwrite(method="lookup(J)I", parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0, rules=SubjectMixin.class))
+                @TypedOverwrite(method="lookup(J)I")
                 public static int lookup(BlockPos value) { return (int)value.value(); }
                 @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE, method="sample.BlockPos.asLong()J")
                 private static BlockPos keep(BlockPos value) { return java.util.Objects.requireNonNull(value); }

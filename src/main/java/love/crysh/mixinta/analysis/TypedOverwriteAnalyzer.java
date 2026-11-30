@@ -48,11 +48,6 @@ public final class TypedOverwriteAnalyzer {
         this.resources = resources;
     }
 
-    /** 返回规则容器的内部类名，运行时应在准备批次前读取其 class 资源。 */
-    public static Set<String> requiredRuleClasses(Map<String, byte[]> mixinClasses) {
-        return RepresentationRuleReader.requiredClasses(mixinClasses);
-    }
-
     public PreparedOverwrites prepare(Map<String, byte[]> originals, Map<String, byte[]> mixinClasses) {
         return prepare(originals, mixinClasses, null);
     }
@@ -165,14 +160,9 @@ public final class TypedOverwriteAnalyzer {
                         diagnostics.add(problem("MISSING_IMPLEMENTATION", location, method.name));
                     }
                     MethodKey targetKey = new MethodKey(target.name, original.name, original.desc);
-                    List<RepresentationMigration> representations = RepresentationRuleReader.read(annotation, targetKey, method,
+                    List<RepresentationMigration> representations = RepresentationRuleReader.read(targetKey, method,
                             mixin.name, targets, mixins, hierarchy, diagnostics, effectiveTargets);
-                    boolean parameterMigration = representations.stream().anyMatch(RepresentationMigration::parameterMigration);
                     boolean returnMigration = representations.stream().anyMatch(RepresentationMigration::returnContainer);
-                    if (original.desc.equals(method.desc) && parameterMigration) {
-                        diagnostics.add(problem("INVALID_REPRESENTATION_RULE", location,
-                                "Unchanged descriptor has parameter migration declarations"));
-                    }
                     if (!original.desc.equals(method.desc)) {
                         validateMigration(target, original, method, location, matchingName, hierarchy, representations, diagnostics);
                     } else if (returnMigration && (original.access & Opcodes.ACC_PRIVATE) == 0) {

@@ -470,15 +470,6 @@ public final class TypedOverwriteRuntime {
                     PARTICIPANTS.add(name);
                 }
             }
-            for (String name : TypedOverwriteAnalyzer.requiredRuleClasses(bindings.mixins())) {
-                if (!bindings.mixins().containsKey(name)) {
-                    byte[] bytes = readInput(name);
-                    if (bytes != null && MixinDiscovery.isMixin(ClassFiles.read(bytes))) {
-                        throw fail("RULE_MIXIN_NOT_ACTIVE", name);
-                    }
-                    if (bytes != null) ORIGINALS.putIfAbsent(name, bytes);
-                }
-            }
             prepared = new TypedOverwriteAnalyzer((ClassByteSource) TypedOverwriteRuntime::readDependency)
                     .prepareRuntime(ORIGINALS, bindings.mixins(), bindings.targets(), DISCOVERY::remap);
             DISCOVERY.seal(prepared.mixins(), bindings);

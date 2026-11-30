@@ -265,7 +265,7 @@ class InvocationSemanticsTest {
         sources.put("sample.Subject", "package sample; public class Subject {public static int lookup(long value){return (int)value;}}");
         sources.put("sample.SubjectMixin", """
                 package sample; @org.spongepowered.asm.mixin.Mixin(Subject.class) public class SubjectMixin {
-                    @love.crysh.mixinta.anno.TypedOverwrite(method="lookup(J)I",parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0,rules=Rules.class))
+                    @love.crysh.mixinta.anno.TypedOverwrite(method="lookup(J)I")
                     public static int lookup(Pos value){return (int)value.value();}
                 }
                 """);
@@ -277,10 +277,12 @@ class InvocationSemanticsTest {
                 }
                 """);
         sources.put("sample.Rules", """
-                package sample; public class Rules {
-                    @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,method="sample.Pos.asLong()J")
+                package sample; @org.spongepowered.asm.mixin.Mixin(Subject.class) public class Rules {
+                    @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,method="sample.Pos.asLong()J",
+                        overwrite="sample.SubjectMixin.lookup(Lsample/Pos;)I")
                     public static Pos keep(Pos value){return value;}
-                    @love.crysh.mixinta.anno.TypeRule(love.crysh.mixinta.anno.TypeRule.Kind.READ)
+                    @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.READ,
+                        overwrite="sample.SubjectMixin.lookup(Lsample/Pos;)I")
                     public static Pos read(Pos value){return java.util.Objects.requireNonNull(value);}
                 }
                 """);

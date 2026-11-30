@@ -562,8 +562,7 @@ class RuntimeInitializationIT {
                         package fixture.mixin;
                         @org.spongepowered.asm.mixin.Mixin(targets="fixture.business.Subject", remap=false)
                         public class SubjectMixin {
-                            @love.crysh.mixinta.anno.TypedOverwrite(method="lookup(J)I",
-                                    parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0, rules=SubjectMixin.class))
+                            @love.crysh.mixinta.anno.TypedOverwrite(method="lookup(J)I")
                             public static int lookup(fixture.business.BlockPos value) { return (int)value.packed(); }
                             @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,
                                     method="fixture/business/BlockPos.asLong()J")
@@ -639,8 +638,7 @@ class RuntimeInitializationIT {
                         package fixture.mixin;
                         @org.spongepowered.asm.mixin.Mixin(targets="fixture.business.Subject", remap=false)
                         public class SubjectMixin {
-                            @love.crysh.mixinta.anno.TypedOverwrite(method="lookup(J)I",
-                                    parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0, rules=SubjectMixin.class))
+                            @love.crysh.mixinta.anno.TypedOverwrite(method="lookup(J)I")
                             public static int lookup(fixture.business.BlockPos value) { return (int)value.value(); }
                             @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,
                                     method="fixture/business/BlockPos.asLong()J")

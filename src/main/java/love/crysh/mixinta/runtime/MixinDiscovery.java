@@ -1,6 +1,5 @@
 package love.crysh.mixinta.runtime;
 
-import love.crysh.mixinta.analysis.TypedOverwriteAnalyzer;
 import love.crysh.mixinta.analysis.declaration.MixinAnnotations;
 import love.crysh.mixinta.analysis.declaration.RepresentationRuleReader;
 import love.crysh.mixinta.analysis.declaration.OverwriteDeclaration;
@@ -169,14 +168,12 @@ final class MixinDiscovery {
         }
         targets.replaceAll((name, values) -> values.stream().distinct().sorted().toList());
         Set<String> needed = new LinkedHashSet<>();
-        mixins.forEach((name, bytes) -> { if (hasDeclarations(ClassFiles.read(bytes))) needed.add(name); });
+        mixins.forEach((name, bytes) -> {
+            ClassNode node = ClassFiles.read(bytes);
+            if (hasDeclarations(node) || RepresentationRuleReader.hasRules(node)) needed.add(name);
+        });
         Map<String, byte[]> declarations = new LinkedHashMap<>();
         Map<String, List<String>> bindings = new LinkedHashMap<>();
-        for (String name : List.copyOf(needed)) {
-            for (String rule : TypedOverwriteAnalyzer.requiredRuleClasses(Map.of(name, mixins.get(name)))) {
-                if (mixins.containsKey(rule)) needed.add(rule);
-            }
-        }
         for (String name : needed) {
             declarations.put(name, mixins.get(name));
             bindings.put(name, targets.get(name));

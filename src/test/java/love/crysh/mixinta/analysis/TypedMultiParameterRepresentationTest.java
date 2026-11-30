@@ -45,10 +45,7 @@ class TypedMultiParameterRepresentationTest {
                         package sample;
                         @org.spongepowered.asm.mixin.Mixin(value=Subject.class,remap=false)
                         public class SubjectMixin {
-                            @love.crysh.mixinta.anno.TypedOverwrite(method="combine(JDJ)I", parameters={
-                                @love.crysh.mixinta.anno.ParameterMigration(parameter=0,rules=SubjectMixin.class),
-                                @love.crysh.mixinta.anno.ParameterMigration(parameter=2,rules=SubjectMixin.class)
-                            })
+                            @love.crysh.mixinta.anno.TypedOverwrite(method="combine(JDJ)I")
                             public int combine(BlockPos first,double factor,BlockPos second){
                                 return (int)(first.value()*factor+second.value());
                             }
@@ -121,10 +118,7 @@ class TypedMultiParameterRepresentationTest {
                         @org.spongepowered.asm.mixin.Mixin(value=Subject.class,remap=false)
                         %s
                         public class SubjectMixin {
-                            @love.crysh.mixinta.anno.TypedOverwrite(method="combine(JJ)I", parameters={
-                                @love.crysh.mixinta.anno.ParameterMigration(parameter=0,rules=SubjectMixin.class),
-                                @love.crysh.mixinta.anno.ParameterMigration(parameter=1,rules=SubjectMixin.class)
-                            })
+                            @love.crysh.mixinta.anno.TypedOverwrite(method="combine(JJ)I")
                             public static int combine(BlockPos first,BlockPos second){return (int)(first.value()+second.value());}
                             @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,
                                 method="sample.BlockPos.asLong()J")
@@ -144,36 +138,34 @@ class TypedMultiParameterRepresentationTest {
                 + "public static int run(){" + runBody + "} }");
         sources.put("sample.BlockPos", "package sample; public record BlockPos(long value){public long asLong(){return value;}}");
         sources.put("sample.OtherPos", "package sample; public record OtherPos(long value){public long asLong(){return value;}}");
+        String overwrite = "sample.SubjectMixin.combine(Lsample/BlockPos;Lsample/OtherPos;)I";
         sources.put("sample.SubjectMixin", """
                 package sample;
                 @org.spongepowered.asm.mixin.Mixin(value=Subject.class,remap=false)
                 public class SubjectMixin {
-                    @love.crysh.mixinta.anno.TypedOverwrite(method="combine(JJ)I", parameters={
-                        @love.crysh.mixinta.anno.ParameterMigration(parameter=0,rules=BlockPosRules.class),
-                        @love.crysh.mixinta.anno.ParameterMigration(parameter=1,rules=OtherPosRules.class)
-                    })
+                    @love.crysh.mixinta.anno.TypedOverwrite(method="combine(JJ)I")
                     public static int combine(BlockPos first,OtherPos second){return (int)(first.value()+second.value());}
                 }
                 """);
-        sources.put("sample.BlockPosRules", rulesMixin("BlockPos", "BlockPos"));
-        sources.put("sample.OtherPosRules", rulesMixin("OtherPos", secondSource));
+        sources.put("sample.BlockPosRules", rulesMixin("BlockPos", "BlockPos", overwrite));
+        sources.put("sample.OtherPosRules", rulesMixin("OtherPos", secondSource, overwrite));
         return BytecodeFixtures.split(BytecodeFixtures.compile(sources));
     }
 
-    private static String rulesMixin(String representation, String sourceType) {
+    private static String rulesMixin(String representation, String sourceType, String overwrite) {
         return """
                 package sample;
                 @org.spongepowered.asm.mixin.Mixin(value=Subject.class,remap=false)
                 public class %sRules {
                     @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,
-                        method="sample.%s.asLong()J")
+                        method="sample.%s.asLong()J", overwrite="%s")
                     public static %s keep(%s value){return new %s(value.value());}
-                    @love.crysh.mixinta.anno.TypeRule(love.crysh.mixinta.anno.TypeRule.Kind.READ)
+                    @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.READ, overwrite="%s")
                     public static %s read(%s value){return java.util.Objects.requireNonNull(value);}
-                    @love.crysh.mixinta.anno.TypeRule(love.crysh.mixinta.anno.TypeRule.Kind.ENCODE)
+                    @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.ENCODE, overwrite="%s")
                     public static long encode(%s value){return value.value();}
                 }
-                """.formatted(representation, sourceType, representation, sourceType, representation, representation,
-                        representation, representation);
+                """.formatted(representation, sourceType, overwrite, representation, sourceType, representation,
+                        overwrite, representation, representation, overwrite, representation);
     }
 }

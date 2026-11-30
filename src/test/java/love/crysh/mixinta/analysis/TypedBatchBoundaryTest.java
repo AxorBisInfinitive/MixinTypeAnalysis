@@ -62,11 +62,11 @@ class TypedBatchBoundaryTest {
                 a.add(value); b.add(value);
                 return first(a.peek()) + second(b.peek());
                 """, "BlockPos", "RulesA", false);
-        var originals = new LinkedHashMap<>(base.originals());
-        var rules = ClassFiles.read(originals.get("sample/RulesA"));
-        rules.methods.stream().filter(method -> method.name.equals("encode")).forEach(method -> method.visibleAnnotations.clear());
-        originals.put(rules.name, ClassFiles.write(rules));
-        var output = new BytecodeFixtures.Fixture(originals, base.mixins()).transform();
+        var mixins = new LinkedHashMap<>(base.mixins());
+        var rules = ClassFiles.read(mixins.get("sample/SubjectMixin"));
+        rules.methods.stream().filter(method -> method.name.equals("RulesA$encode")).forEach(method -> method.visibleAnnotations.clear());
+        mixins.put(rules.name, ClassFiles.write(rules));
+        var output = new BytecodeFixtures.Fixture(base.originals(), mixins).transform();
         assertEquals(24L, BytecodeFixtures.loader(output).loadClass("sample.Subject").getMethod("run").invoke(null));
     }
 
@@ -77,11 +77,11 @@ class TypedBatchBoundaryTest {
                 q.add(new BlockPos(12).asLong());
                 return first(q.peek()) + second(q.peek());
                 """, "BlockPos", "RulesB", false);
-        var originals = new LinkedHashMap<>(base.originals());
-        var rules = ClassFiles.read(originals.get("sample/RulesB"));
-        rules.methods.stream().filter(method -> method.name.equals("keep")).forEach(method -> method.visibleAnnotations.clear());
-        originals.put(rules.name, ClassFiles.write(rules));
-        var failure = failure(new BytecodeFixtures.Fixture(originals, base.mixins()));
+        var mixins = new LinkedHashMap<>(base.mixins());
+        var rules = ClassFiles.read(mixins.get("sample/SubjectMixin"));
+        rules.methods.stream().filter(method -> method.name.equals("RulesB$keep")).forEach(method -> method.visibleAnnotations.clear());
+        mixins.put(rules.name, ClassFiles.write(rules));
+        var failure = failure(new BytecodeFixtures.Fixture(base.originals(), mixins));
         assertTrue(failure.diagnostics().stream().anyMatch(d -> d.code().equals("MISSING_PRODUCER_RULE")));
     }
 
@@ -253,6 +253,7 @@ class TypedBatchBoundaryTest {
                     }
                 });
         mixin.methods.add(third);
+        TypedBatchRepresentationTest.bindRules(mixin, "RulesA$", "sample.SubjectMixin.third(Lsample/BlockPos;)I");
         mixins.put(mixin.name, ClassFiles.write(mixin));
         var conflict = failure(new BytecodeFixtures.Fixture(base.originals(), mixins)).diagnostics().stream()
                 .filter(d -> d.code().equals("CONTAINER_SIGNATURE_CONFLICT")).findFirst().orElseThrow();

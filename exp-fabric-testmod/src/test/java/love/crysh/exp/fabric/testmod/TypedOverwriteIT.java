@@ -30,7 +30,7 @@ class TypedOverwriteIT {
     private static final String MIXIN_PACKAGE = "fixture.mixin";
     private static final String TYPED = "@love.crysh.mixinta.anno.TypedOverwrite(method=\"div(II)I\")";
     private static final String REFERENCE_MIXIN = """
-            @love.crysh.mixinta.anno.TypedOverwrite(method="lookup(J)I", parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0, rules=SubjectMixin.class))
+            @love.crysh.mixinta.anno.TypedOverwrite(method="lookup(J)I")
             public static int lookup(love.crysh.exp.BlockPos value){return (int)value.value();}
             @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE, method="love.crysh.exp.BlockPos.asLong()J")
             private static love.crysh.exp.BlockPos keep(love.crysh.exp.BlockPos value){return value;}
@@ -116,16 +116,16 @@ class TypedOverwriteIT {
                 "love.crysh.exp.BlockPos", "package love.crysh.exp; public record BlockPos(long value){}",
                 "love.crysh.exp.Main", "package love.crysh.exp; public class Main { public static void main(String[] args){System.out.println(\"BUSINESS_EXECUTED\");System.out.println(\"RESULT=\"+Subject.run());} }"),
                 Map.of("SubjectMixin", mixin("SubjectMixin", 1000, """
-                        @love.crysh.mixinta.anno.TypedOverwrite(method="first(I)J",returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                        @love.crysh.mixinta.anno.TypedOverwrite(method="first(I)J")
                         private static love.crysh.exp.BlockPos first(int depth){return depth==0?new love.crysh.exp.BlockPos(4294967297L):second(depth-1);}
-                        @love.crysh.mixinta.anno.TypedOverwrite(method="second(I)J",returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                        @love.crysh.mixinta.anno.TypedOverwrite(method="second(I)J")
                         private static love.crysh.exp.BlockPos second(int depth){return depth==0?new love.crysh.exp.BlockPos(4294967297L):first(depth-1);}
-                        @love.crysh.mixinta.anno.TypedOverwrite(method="load()Ljava/util/Queue;",returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                        @love.crysh.mixinta.anno.TypedOverwrite(method="load()Ljava/util/Queue;")
                         private static java.util.Queue<love.crysh.exp.BlockPos> load(){
                             java.util.Queue<love.crysh.exp.BlockPos> values=new java.util.ArrayDeque<>();
                             values.add(first(5));return values;
                         }
-                        @love.crysh.mixinta.anno.TypedOverwrite(method="lookup(J)J",parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0,rules=SubjectMixin.class))
+                        @love.crysh.mixinta.anno.TypedOverwrite(method="lookup(J)J")
                         private static long lookup(love.crysh.exp.BlockPos value){return value.value();}
                         @love.crysh.mixinta.anno.TypeRule(love.crysh.mixinta.anno.TypeRule.Kind.READ)
                         private static love.crysh.exp.BlockPos read(love.crysh.exp.BlockPos value){return java.util.Objects.requireNonNull(value);}
@@ -239,9 +239,9 @@ class TypedOverwriteIT {
 
     private static String referenceReturnMixin(boolean encoder) {
         return """
-                @love.crysh.mixinta.anno.TypedOverwrite(method="value()J",returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                @love.crysh.mixinta.anno.TypedOverwrite(method="value()J")
                 public static love.crysh.exp.BlockPos value(){return new love.crysh.exp.BlockPos(4294967297L);}
-                @love.crysh.mixinta.anno.TypedOverwrite(method="lookup(J)J",parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0,rules=SubjectMixin.class))
+                @love.crysh.mixinta.anno.TypedOverwrite(method="lookup(J)J")
                 public static long lookup(love.crysh.exp.BlockPos value){return value.value();}
                 @love.crysh.mixinta.anno.TypeRule(love.crysh.mixinta.anno.TypeRule.Kind.READ)
                 private static love.crysh.exp.BlockPos read(love.crysh.exp.BlockPos value){return java.util.Objects.requireNonNull(value);}
@@ -280,15 +280,13 @@ class TypedOverwriteIT {
                         }
                         """),
                 Map.of("SubjectMixin", mixin("SubjectMixin", 1000, """
-                        @love.crysh.mixinta.anno.TypedOverwrite(method="load()Ljava/util/Queue;",
-                            returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                        @love.crysh.mixinta.anno.TypedOverwrite(method="load()Ljava/util/Queue;")
                         private static java.util.Queue<love.crysh.exp.BlockPos> load() {
                             java.util.Queue<love.crysh.exp.BlockPos> values = new java.util.ArrayDeque<>();
                             values.add(new love.crysh.exp.BlockPos(42));
                             return values;
                         }
-                        @love.crysh.mixinta.anno.TypedOverwrite(method="lookup(J)I",
-                            parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0, rules=SubjectMixin.class))
+                        @love.crysh.mixinta.anno.TypedOverwrite(method="lookup(J)I")
                         private static int lookup(love.crysh.exp.BlockPos value) { return (int)value.value(); }
                         @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.READ)
                         private static love.crysh.exp.BlockPos read(love.crysh.exp.BlockPos value) {
@@ -419,7 +417,6 @@ class TypedOverwriteIT {
             resources = Map.of("love/crysh/exp/Child.class", Files.readAllBytes(child.resolve("love/crysh/exp/Child.class")));
         }
         String source = "@love.crysh.mixinta.anno.TypedOverwrite(method=\"value(" + (representation ? "J" : "I") + ")I\""
-                + (representation ? ",parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0,rules=SubjectMixin.class)" : "")
                 + ")" + implementationFlags + "int value(" + (representation ? "love.crysh.exp.Pos" : unchanged ? "int" : "double") + " x){return 2;}"
                 + (representation ? """
                     @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,method="love.crysh.exp.Pos.asLong()J")
@@ -896,8 +893,12 @@ class TypedOverwriteIT {
             app.put("love.crysh.exp.Caller", "package love.crysh.exp;public class Caller extends B{public int run(){return Subject.lookup(super.make().poll());}}");
             app.put(SUBJECT, "package love.crysh.exp;public class Subject{public static int lookup(long value){return (int)value;}}");
             mixins.put("SubjectMixin", mixin("SubjectMixin", 1000, """
-                    @love.crysh.mixinta.anno.TypedOverwrite(method="lookup(J)I",parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0,rules=fixture.Rules.class))
+                    @love.crysh.mixinta.anno.TypedOverwrite(method="lookup(J)I")
                     public static int lookup(love.crysh.exp.Pos value){return (int)value.value();}
+                    @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,method="love.crysh.exp.Pos.asLong()J")
+                    private static love.crysh.exp.Pos keep(love.crysh.exp.Pos value){return value;}
+                    @love.crysh.mixinta.anno.TypeRule(love.crysh.mixinta.anno.TypeRule.Kind.READ)
+                    private static love.crysh.exp.Pos read(love.crysh.exp.Pos value){return java.util.Objects.requireNonNull(value);}
                     """));
             mixins.put("AMixin", """
                     package fixture.mixin;@org.spongepowered.asm.mixin.Mixin(targets="love.crysh.exp.A",remap=false)public class AMixin{
@@ -907,14 +908,6 @@ class TypedOverwriteIT {
                     }
                     """);
             mixins.put("CallerMixin", "package fixture.mixin;@org.spongepowered.asm.mixin.Mixin(targets=\"love.crysh.exp.Caller\",remap=false)public class CallerMixin{}");
-            helpers.put("fixture.Rules", """
-                    package fixture;public class Rules{
-                        @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,method="love.crysh.exp.Pos.asLong()J")
-                        public static love.crysh.exp.Pos keep(love.crysh.exp.Pos value){return value;}
-                        @love.crysh.mixinta.anno.TypeRule(love.crysh.mixinta.anno.TypeRule.Kind.READ)
-                        public static love.crysh.exp.Pos read(love.crysh.exp.Pos value){return java.util.Objects.requireNonNull(value);}
-                    }
-                    """);
             mutation = "for(var instruction:method.instructions)if(instruction instanceof org.objectweb.asm.tree.MethodInsnNode call&&call.name.equals(\"make\"))call.owner=\"love/crysh/exp/A\";";
             entry = "new Caller().run()";
         } else if (scenario.startsWith("interface")) {
@@ -995,25 +988,26 @@ class TypedOverwriteIT {
                             System.out.println("RESULT="+caller.Caller.run());
                         }}
                         """);
-        String rules = """
-                package fixture; public class Rules {
-                    @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE, method="love.crysh.exp.Pos.asLong()J")
-                    public static love.crysh.exp.Pos keep(love.crysh.exp.Pos value){return value;}
-                    @love.crysh.mixinta.anno.TypeRule(love.crysh.mixinta.anno.TypeRule.Kind.READ)
-                    public static love.crysh.exp.Pos read(love.crysh.exp.Pos value){return java.util.Objects.requireNonNull(value);}
-                }
-                """;
         String mixin = """
                 package fixture.mixin;
                 @org.spongepowered.asm.mixin.Mixin(targets="love.crysh.exp.Parent", remap=false)
                 public class ParentMixin {
-                    @love.crysh.mixinta.anno.TypedOverwrite(method="value(%s)I"%s)
+                    @love.crysh.mixinta.anno.TypedOverwrite(method="value(%s)I")
                     public static int value(%s x){return %s+1;}
                 }
-                """.formatted(reference ? "J" : "I", reference
-                        ? ", parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0,rules=fixture.Rules.class)" : "",
+                """.formatted(reference ? "J" : "I",
                         reference ? "love.crysh.exp.Pos" : "double", reference ? "(int)x.value()" : "(int)x");
-        Result result = launch(app, Map.of("ParentMixin", mixin), List.of(), Map.of("fixture.Rules", rules));
+        Map<String, String> mixins = new LinkedHashMap<>();
+        mixins.put("ParentMixin", mixin);
+        if (reference) mixins.put("PosMixin", """
+                package fixture.mixin;
+                @org.spongepowered.asm.mixin.Mixin(targets="love.crysh.exp.Pos",remap=false)
+                public class PosMixin {
+                    @love.crysh.mixinta.anno.TypedOverwrite(method="asLong()J")
+                    public love.crysh.exp.Pos asLong(){return (love.crysh.exp.Pos)(Object)this;}
+                }
+                """);
+        Result result = launch(app, mixins, List.of());
         if (scenario.equals("hidden-overload")) {
             result.failure("INVALID_INVOCATION_FORM", "inaccessible owner love/crysh/exp/Parent", "Caller.run()", "outputsPublished=false");
         } else {
@@ -2504,16 +2498,12 @@ class TypedOverwriteIT {
         String type = compatible || scenario.equals("rules") ? "BlockPos" : "OtherPos";
         String rules = """
                 package fixture;
-                import love.crysh.mixinta.anno.TypeRule;
                 import love.crysh.exp.BlockPos;
                 import love.crysh.exp.OtherPos;
                 public class %s {
                     public static int sources;
-                    @TypeRule(value=TypeRule.Kind.SOURCE, method="love.crysh.exp.BlockPos.asLong()J")
                     public static %s keep(BlockPos value) { sources++; return %s; }
-                    @TypeRule(TypeRule.Kind.READ)
                     public static %s read(%s value) { return java.util.Objects.requireNonNull(value); }
-                    @TypeRule(TypeRule.Kind.ENCODE)
                     public static long encode(%s value) { return value.value(); }
                 }
                 """;
@@ -2610,14 +2600,18 @@ class TypedOverwriteIT {
                 }
                 """.formatted(type));
         String declarations = """
-                @love.crysh.mixinta.anno.TypedOverwrite(method="first(J)I",
-                    parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0, rules=fixture.RulesA.class))
+                @love.crysh.mixinta.anno.TypedOverwrite(method="first(J)I")
                 public static int first(love.crysh.exp.BlockPos value){return (int)value.value();}
-                @love.crysh.mixinta.anno.TypedOverwrite(method="second(J)I",
-                    parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0, rules=fixture.%s.class))
+                @love.crysh.mixinta.anno.TypedOverwrite(method="second(J)I")
                 public static int second(love.crysh.exp.%s value){return (int)value.value();}
-                """.formatted(compatible ? "RulesA" : "RulesB", type);
-        Result result = launch(app, Map.of("SubjectMixin", mixin("SubjectMixin", 1000, declarations)), List.of(), helpers);
+                """.formatted(type);
+        String first = MIXIN_PACKAGE + ".SubjectMixin.first(Llove/crysh/exp/BlockPos;)I";
+        String second = MIXIN_PACKAGE + ".SubjectMixin.second(Llove/crysh/exp/" + type + ";)I";
+        String boundRules = ruleDelegates("RulesA", "BlockPos", compatible ? List.of(first, second) : List.of(first));
+        if (!compatible) boundRules += ruleDelegates("RulesB", type, List.of(second));
+        Result result = launch(app, Map.of(
+                "SubjectMixin", mixin("SubjectMixin", 1000, declarations),
+                "SubjectRulesMixin", mixin("SubjectRulesMixin", 1000, boundRules)), List.of(), helpers);
         if (cross || scenario.equals("compatible") || independent || scenario.equals("null")) {
             result.success();
             int expected = cross ? 24 : scenario.equals("null") ? 15 : compatible ? 52 : 34;
@@ -2645,6 +2639,21 @@ class TypedOverwriteIT {
         sources.put("love.crysh.exp.Main", "package love.crysh.exp; public final class Main {public static void main(String[] args) throws Exception {"
                 + "System.out.println(\"BUSINESS_EXECUTED\");" + main + "}}");
         return sources;
+    }
+
+    private static String ruleDelegates(String owner, String representation, List<String> bindings) {
+        StringBuilder methods = new StringBuilder();
+        for (String kind : List.of("SOURCE", "READ", "ENCODE")) {
+            for (String binding : bindings) methods.append("@love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.")
+                    .append(kind).append(",overwrite=\"").append(binding).append("\"")
+                    .append(kind.equals("SOURCE") ? ",method=\"love.crysh.exp.BlockPos.asLong()J\"" : "").append(")");
+            String name = kind.equals("SOURCE") ? "keep" : kind.equals("READ") ? "read" : "encode";
+            methods.append("private static ").append(kind.equals("ENCODE") ? "long" : "love.crysh.exp." + representation)
+                    .append(' ').append(owner).append('$').append(name).append('(')
+                    .append("love.crysh.exp.").append(kind.equals("SOURCE") ? "BlockPos" : representation)
+                    .append(" value){return fixture.").append(owner).append('.').append(name).append("(value);}");
+        }
+        return methods.toString();
     }
 
     private static String mixin(String name, int priority, String body) {

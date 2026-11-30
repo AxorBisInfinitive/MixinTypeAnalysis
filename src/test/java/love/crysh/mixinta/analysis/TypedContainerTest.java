@@ -35,12 +35,11 @@ class TypedContainerTest {
                 private static int lookup(long value) { return (int)value; }
                 public static int run() { return lookup(load().poll()); }
                 """, """
-                @TypedOverwrite(method="load()Ljava/util/Queue;",
-                    returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                @TypedOverwrite(method="load()Ljava/util/Queue;")
                 private static java.util.Queue<sample.BlockPos> load() { return (java.util.Queue) build(); }
                 @org.spongepowered.asm.mixin.Shadow
                 private static native java.util.Queue<Long> build();
-                @TypedOverwrite(method="lookup(J)I", parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0, rules=SubjectMixin.class))
+                @TypedOverwrite(method="lookup(J)I")
                 private static int lookup(sample.BlockPos value) { return (int)value.value(); }
                 @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,
                     method="sample.BlockPos.asLong()J")
@@ -69,8 +68,7 @@ class TypedContainerTest {
                     return load(values).size();
                 }
                 """, """
-                @TypedOverwrite(method="load(Ljava/util/Queue;)Ljava/util/Queue;",
-                    returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                @TypedOverwrite(method="load(Ljava/util/Queue;)Ljava/util/Queue;")
                 private static java.util.Queue<sample.BlockPos> load(java.util.Queue<sample.BlockPos> values) { return values; }
                 @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,
                     method="sample.BlockPos.asLong()J")
@@ -103,11 +101,10 @@ class TypedContainerTest {
                     return lookup(choose(flag, left, right).poll());
                 }
                 """, """
-                @TypedOverwrite(method="choose(ZLjava/util/Queue;Ljava/util/Queue;)Ljava/util/Queue;",
-                    returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                @TypedOverwrite(method="choose(ZLjava/util/Queue;Ljava/util/Queue;)Ljava/util/Queue;")
                 private static java.util.Queue<sample.BlockPos> choose(boolean flag, java.util.Queue<sample.BlockPos> left,
                         java.util.Queue<sample.BlockPos> right) { return flag ? left : right; }
-                @TypedOverwrite(method="lookup(J)I", parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0, rules=SubjectMixin.class))
+                @TypedOverwrite(method="lookup(J)I")
                 private static int lookup(sample.BlockPos value) { return (int)value.value(); }
                 @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,
                     method="sample.BlockPos.asLong()J")
@@ -140,15 +137,13 @@ class TypedContainerTest {
                     return lookup(values.poll());
                 }
                 """, """
-                @TypedOverwrite(method="load()Ljava/util/Queue;",
-                    returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                @TypedOverwrite(method="load()Ljava/util/Queue;")
                 private static java.util.Queue<BlockPos> load() {
                     java.util.Queue<BlockPos> values = new java.util.ArrayDeque<>();
                     values.add(new BlockPos(42));
                     return values;
                 }
-                @TypedOverwrite(method="lookup(J)I",
-                    parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0, rules=SubjectMixin.class))
+                @TypedOverwrite(method="lookup(J)I")
                 private static int lookup(BlockPos value) { return (int)value.value(); }
                 @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,
                     method="sample.BlockPos.asLong()J")
@@ -184,8 +179,7 @@ class TypedContainerTest {
         var fixture = BytecodeFixtures.fixture("""
                 public static java.util.Queue<Long> load() { return new java.util.ArrayDeque<>(); }
                 """, """
-                @TypedOverwrite(method="load()Ljava/util/Queue;",
-                    returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                @TypedOverwrite(method="load()Ljava/util/Queue;")
                 public static java.util.Queue<BlockPos> load() { return new java.util.ArrayDeque<>(); }
                 """, Map.of("sample.BlockPos", "package sample; public record BlockPos(long value) { }"));
 
@@ -209,8 +203,7 @@ class TypedContainerTest {
                     return values.size();
                 }
                 """, """
-                @TypedOverwrite(method="load()Ljava/util/Queue;",
-                    returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                @TypedOverwrite(method="load()Ljava/util/Queue;")
                 private static java.util.Queue<BlockPos> load() {
                     java.util.Queue<BlockPos> values = new java.util.ArrayDeque<>();
                     values.add(new BlockPos(42));
@@ -242,8 +235,7 @@ class TypedContainerTest {
                     return values.size();
                 }
                 """.formatted(boundary), """
-                @TypedOverwrite(method="load()Ljava/util/Queue;",
-                    returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                @TypedOverwrite(method="load()Ljava/util/Queue;")
                 private static java.util.Queue<BlockPos> load() {
                     java.util.Queue<BlockPos> values = new java.util.ArrayDeque<>();
                     values.add(new BlockPos(42));
@@ -269,8 +261,7 @@ class TypedContainerTest {
                 private static int consume(java.util.Queue<Long> values) { return values.size(); }
                 public static int run() { return consume(load()); }
                 """, """
-                @TypedOverwrite(method="load()Ljava/util/Queue;",
-                    returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                @TypedOverwrite(method="load()Ljava/util/Queue;")
                 private static java.util.Queue<BlockPos> load() {
                     java.util.Queue<BlockPos> values = new java.util.ArrayDeque<>();
                     values.add(new BlockPos(42));
@@ -295,8 +286,7 @@ class TypedContainerTest {
                 public static java.util.Queue<Long> expose() { return load(); }
                 public static int run() { return expose().size(); }
                 """, """
-                @TypedOverwrite(method="load()Ljava/util/Queue;",
-                    returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                @TypedOverwrite(method="load()Ljava/util/Queue;")
                 private static java.util.Queue<BlockPos> load() {
                     java.util.Queue<BlockPos> values = new java.util.ArrayDeque<>();
                     values.add(new BlockPos(42));
@@ -324,8 +314,7 @@ class TypedContainerTest {
                 private static void send(Sink sink) { sink.accept(load()); }
                 public static int run() { send(values -> values.size()); return 1; }
                 """, """
-                @TypedOverwrite(method="load()Ljava/util/Queue;",
-                    returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                @TypedOverwrite(method="load()Ljava/util/Queue;")
                 private static java.util.Queue<BlockPos> load() {
                     java.util.Queue<BlockPos> values = new java.util.ArrayDeque<>();
                     values.add(new BlockPos(42));
@@ -354,8 +343,7 @@ class TypedContainerTest {
                 }
                 public static int run() { return load().size(); }
                 """, """
-                @TypedOverwrite(method="load()Ljava/util/Queue;",
-                    returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                @TypedOverwrite(method="load()Ljava/util/Queue;")
                 private static java.util.Queue<BlockPos> load() {
                     java.util.Queue<BlockPos> values = new java.util.ArrayDeque<>();
                     values.add(new BlockPos(42));
@@ -384,8 +372,7 @@ class TypedContainerTest {
                     return flag ? values : unknown();
                 }
                 """, """
-                @TypedOverwrite(method="load(Z)Ljava/util/Queue;",
-                    returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                @TypedOverwrite(method="load(Z)Ljava/util/Queue;")
                 private static java.util.Queue<BlockPos> load(boolean flag) {
                     java.util.Queue<BlockPos> values = new java.util.ArrayDeque<>();
                     values.add(new BlockPos(42));
@@ -413,8 +400,7 @@ class TypedContainerTest {
                     return values == null ? -1 : values.size();
                 }
                 """, """
-                @TypedOverwrite(method="load(Z)Ljava/util/Queue;",
-                    returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                @TypedOverwrite(method="load(Z)Ljava/util/Queue;")
                 private static java.util.Queue<BlockPos> load(boolean flag) {
                     java.util.Queue<BlockPos> values = new java.util.ArrayDeque<>();
                     values.add(new BlockPos(42));
@@ -439,8 +425,7 @@ class TypedContainerTest {
                     return values;
                 }
                 """, """
-                @TypedOverwrite(method="load()Ljava/util/Queue;",
-                    returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                @TypedOverwrite(method="load()Ljava/util/Queue;")
                 private static java.util.Queue<BlockPos> load() {
                     java.util.Queue values = new java.util.ArrayDeque();
                     values.add(42L);
@@ -465,8 +450,7 @@ class TypedContainerTest {
                     return values;
                 }
                 """, """
-                @TypedOverwrite(method="load()Ljava/util/Queue;",
-                    returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                @TypedOverwrite(method="load()Ljava/util/Queue;")
                 private static java.util.Queue<BlockPos> load() {
                     java.util.Queue values = new java.util.ArrayDeque();
                     values.add(new BlockPos(42));
@@ -483,18 +467,15 @@ class TypedContainerTest {
     }
 
     @Test
-    void reportsUnavailableReturnContainerSignatureWhenTheGenericElementIsMissing() {
+    void keepsRawReturnContainersWithoutAnElementMigration() {
         var fixture = BytecodeFixtures.fixture("""
                 private static java.util.Queue load() { return new java.util.ArrayDeque(); }
                 """, """
-                @TypedOverwrite(method="load()Ljava/util/Queue;",
-                    returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                @TypedOverwrite(method="load()Ljava/util/Queue;")
                 private static java.util.Queue load() { return new java.util.ArrayDeque(); }
                 """, Map.of("sample.BlockPos", "package sample; public record BlockPos(long value) { }"));
 
-        var failure = assertThrows(TypedOverwriteException.class, fixture::prepare);
-
-        assertTrue(failure.diagnostics().stream().anyMatch(value -> value.code().equals("RETURN_CONTAINER_SIGNATURE_UNAVAILABLE")));
+        assertFalse(fixture.prepare().hasRepresentationMigrations());
     }
 
     @Test
@@ -665,7 +646,7 @@ class TypedContainerTest {
                 public static long legacy(long value) { return value; }
                 public static long run(boolean flag) {
                 """ + body + "}" + members, """
-                @TypedOverwrite(method="lookup(J)I", parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0, rules=SubjectMixin.class))
+                @TypedOverwrite(method="lookup(J)I")
                 public static int lookup(BlockPos value) { return (int)value.value(); }
                 @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE, method="sample.BlockPos.asLong()J")
                 public static BlockPos keep(BlockPos value) { return java.util.Objects.requireNonNull(value); }
@@ -708,8 +689,7 @@ class TypedContainerTest {
         return BytecodeFixtures.fixture("""
                 private static java.util.Queue<Long> load() { return new java.util.ArrayDeque<>(); }
                 """, """
-                @TypedOverwrite(method="load()Ljava/util/Queue;",
-                    returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                @TypedOverwrite(method="load()Ljava/util/Queue;")
                 private static java.util.Queue<sample.BlockPos> load() { return new java.util.ArrayDeque<>(); }
                 """, Map.of("sample.BlockPos", "package sample; public record BlockPos(long value) { }"));
     }

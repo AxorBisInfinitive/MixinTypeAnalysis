@@ -1,6 +1,5 @@
 package love.crysh.mixinta.analysis;
 
-import love.crysh.mixinta.analysis.declaration.MixinAnnotations;
 import love.crysh.mixinta.bytecode.ClassFiles;
 import love.crysh.mixinta.diagnostic.DiagnosticVerbosity;
 import love.crysh.mixinta.diagnostic.TypedOverwriteException;
@@ -20,11 +19,11 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class TypedBatchRepresentationTest {
     private static final String FIRST = """
-            @TypedOverwrite(method="first(J)I", parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0, rules=RulesA.class))
+            @TypedOverwrite(method="first(J)I")
             public static int first(BlockPos value) { return (int)value.value(); }
             """;
     private static final String SECOND = """
-            @TypedOverwrite(method="second(J)I", parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0, rules=%s.class))
+            @TypedOverwrite(method="second(J)I")
             public static int second(%s value) { return (int)value.value(); }
             """;
 
@@ -36,31 +35,75 @@ class TypedBatchRepresentationTest {
             Map<String, String> additional, String contracts, String members) {
         String rules = """
                 package sample;
-                import love.crysh.mixinta.anno.TypeRule;
-                %s
                 public class %s {
-                    @TypeRule(value=TypeRule.Kind.SOURCE, method="sample.BlockPos.asLong()J")
                     public static %s keep(BlockPos value) { sources++; return %s; }
                     public static int sources;
-                    @TypeRule(TypeRule.Kind.READ)
                     public static %s read(%s value) { return java.util.Objects.requireNonNull(value); }
-                    @TypeRule(TypeRule.Kind.ENCODE)
                     public static long encode(%s value) { return value.value(); }
                 }
                 """;
         Map<String, String> extra = new LinkedHashMap<>(additional);
         extra.put("sample.BlockPos", "package sample; public record BlockPos(long value) { public long asLong(){return value;} }");
         extra.put("sample.OtherPos", "package sample; public record OtherPos(long value) {}");
-        extra.put("sample.RulesA", rules.formatted(contracts, "RulesA", "BlockPos", "value", "BlockPos", "BlockPos", "BlockPos"));
-        extra.put("sample.RulesB", rules.formatted(contracts, "RulesB", secondType,
+        extra.put("sample.RulesA", rules.formatted("RulesA", "BlockPos", "value", "BlockPos", "BlockPos", "BlockPos"));
+        extra.put("sample.RulesB", rules.formatted("RulesB", secondType,
                 secondType.equals("BlockPos") ? "value" : "new OtherPos(value.value())", secondType, secondType, secondType));
-        String second = SECOND.formatted(secondRules, secondType);
-        return BytecodeFixtures.fixture("""
+        String firstKey = "sample.SubjectMixin.first(Lsample/BlockPos;)I";
+        String secondKey = "sample.SubjectMixin.second(Lsample/" + secondType + ";)I";
+        String helpers = ruleDelegates("RulesA", "BlockPos",
+                secondRules.equals("RulesA") ? java.util.List.of(firstKey, secondKey) : java.util.List.of(firstKey));
+        if (secondRules.equals("RulesB")) helpers += ruleDelegates("RulesB", secondType, java.util.List.of(secondKey));
+        String second = SECOND.formatted(secondType);
+        extra.put("sample.Subject", "package sample; public final class Subject {" + """
                 public static int first(long value) { return (int)value; }
                 public static int second(long value) { return (int)value; }
                 public static long legacy(long a, double b, long c) { return a + (long)b + c; }
                 public static long run() {
-                """ + body + "}" + members, reverse ? second + FIRST : FIRST + second, extra);
+                """ + body + "}" + members + "}");
+        extra.put("sample.SubjectMixin", "package sample; import love.crysh.mixinta.anno.*;"
+                + "@org.spongepowered.asm.mixin.Mixin(value=Subject.class,remap=false)" + contracts
+                + " public class SubjectMixin {" + (reverse ? second + FIRST : FIRST + second) + helpers + "}");
+        return BytecodeFixtures.split(BytecodeFixtures.compile(extra));
+    }
+
+    private static String ruleDelegates(String owner, String representation, java.util.List<String> bindings) {
+        StringBuilder methods = new StringBuilder();
+        for (String kind : java.util.List.of("SOURCE", "READ", "ENCODE")) {
+            for (String binding : bindings) methods.append("@TypeRule(value=TypeRule.Kind.").append(kind)
+                    .append(",overwrite=\"").append(binding).append("\"")
+                    .append(kind.equals("SOURCE") ? ",method=\"sample.BlockPos.asLong()J\"" : "").append(")");
+            String name = kind.equals("SOURCE") ? "keep" : kind.equals("READ") ? "read" : "encode";
+            methods.append("public static ").append(kind.equals("ENCODE") ? "long" : representation)
+                    .append(' ').append(owner).append('$').append(name).append('(')
+                    .append(kind.equals("SOURCE") ? "BlockPos" : representation).append(" value){return ")
+                    .append(owner).append('.').append(name).append("(value);}");
+        }
+        return methods.toString();
+    }
+
+    static void bindRules(org.objectweb.asm.tree.ClassNode mixin, String prefix, String binding) {
+        String ruleType = "Llove/crysh/mixinta/anno/TypeRule;";
+        for (var method : mixin.methods) {
+            if (!method.name.startsWith(prefix)) continue;
+            var repeated = ClassFiles.annotation(method.visibleAnnotations, "Llove/crysh/mixinta/anno/TypeRule$List;");
+            java.util.List<AnnotationNode> annotations;
+            if (repeated == null) {
+                var single = ClassFiles.annotation(method.visibleAnnotations, ruleType);
+                annotations = new java.util.ArrayList<>(java.util.List.of(single));
+                method.visibleAnnotations.remove(single);
+                repeated = new AnnotationNode("Llove/crysh/mixinta/anno/TypeRule$List;");
+                repeated.values = new java.util.ArrayList<>(java.util.List.of("value", annotations));
+                method.visibleAnnotations.add(repeated);
+            } else {
+                @SuppressWarnings("unchecked")
+                var values = (java.util.List<AnnotationNode>) ClassFiles.value(repeated, "value", java.util.List.of());
+                annotations = values;
+            }
+            var copy = new AnnotationNode(ruleType);
+            annotations.getFirst().accept(copy);
+            copy.values.set(copy.values.indexOf("overwrite") + 1, binding);
+            annotations.add(copy);
+        }
     }
 
     @Test
@@ -125,7 +168,7 @@ class TypedBatchRepresentationTest {
         assertEquals(1, loader.loadClass("sample.RulesA").getField("sources").getInt(null));
         var run = ClassFiles.findMethod(ClassFiles.read(output.get("sample/Subject")), "run", "()J");
         assertEquals(1, Arrays.stream(run.instructions.toArray()).filter(instruction -> instruction instanceof MethodInsnNode call
-                && call.owner.equals("sample/RulesA") && call.name.equals("keep")).count());
+                && call.owner.equals("sample/Subject") && call.name.equals("RulesA$keep")).count());
     }
 
     @Test
@@ -230,44 +273,32 @@ class TypedBatchRepresentationTest {
                 "public static int mixed(long value, int extra) { return (int)value + extra; }");
         var classes = BytecodeFixtures.compile(Map.of(
                 "sample.BlockPos", "package sample; public record BlockPos(long value) {}",
-                "sample.RulesA", "package sample; public class RulesA {}",
                 "sample.MixedMixin", """
                 package sample;
                 @org.spongepowered.asm.mixin.Mixin(targets="sample.Subject", remap=false)
                 public class MixedMixin {
-                    @love.crysh.mixinta.anno.TypedOverwrite(method="mixed(JI)I",
-                        parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0, rules=RulesA.class))
+                    @love.crysh.mixinta.anno.TypedOverwrite(method="mixed(JI)I")
                     public static int mixed(BlockPos value, double extra) { return (int)(value.value() + extra); }
                 }
                 """));
         var mixins = new LinkedHashMap<>(base.mixins());
         mixins.put("sample/MixedMixin", classes.get("sample/MixedMixin"));
+        var ruleMixin = ClassFiles.read(mixins.get("sample/SubjectMixin"));
+        bindRules(ruleMixin, "RulesA$", "sample.MixedMixin.mixed(Lsample/BlockPos;D)I");
+        mixins.put(ruleMixin.name, ClassFiles.write(ruleMixin));
         var output = new BytecodeFixtures.Fixture(base.originals(), mixins).transform();
         BytecodeFixtures.verify(output);
         assertEquals(38L, BytecodeFixtures.loader(output).loadClass("sample.Subject").getMethod("run").invoke(null));
     }
 
     @Test
-    void rejectsIncompatibleRepresentationsWithTheSameIdentity() {
+    void infersDistinctParameterMigrationIdentitiesFromTargets() {
         var base = fixture("return first(new BlockPos(12).asLong()) + second(new BlockPos(3).asLong());",
                 "OtherPos", "RulesB", false);
-        var mixins = new LinkedHashMap<String, byte[]>();
-        base.mixins().forEach((name, bytes) -> {
-            var node = ClassFiles.read(bytes);
-            node.methods.forEach(method -> {
-                var annotation = ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_OVERWRITE);
-                if (annotation == null) return;
-                var declaration = (AnnotationNode) ((java.util.List<?>) ClassFiles.value(annotation, "parameters", java.util.List.of())).getFirst();
-                declaration.values.add("id");
-                declaration.values.add("shared");
-            });
-            mixins.put(name, ClassFiles.write(node));
-        });
-        var fixture = new BytecodeFixtures.Fixture(base.originals(), mixins);
-        var prepared = fixture.prepare();
-        var failure = assertThrows(TypedOverwriteException.class,
-                () -> prepared.analyze(BytecodeFixtures.mergeForCoreTest(fixture, prepared)));
-        assertTrue(failure.diagnostics().stream().anyMatch(value -> value.code().equals("MIGRATION_ID_CONFLICT")));
+        var output = base.transform();
+        BytecodeFixtures.verify(output);
+        assertDoesNotThrow(() -> assertEquals(15L,
+                BytecodeFixtures.loader(output).loadClass("sample.Subject").getMethod("run").invoke(null)));
     }
 
     @Test

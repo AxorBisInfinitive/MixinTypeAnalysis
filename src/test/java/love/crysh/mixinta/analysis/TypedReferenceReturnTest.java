@@ -26,8 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class TypedReferenceReturnTest {
     private static final String LOOKUP = """
-            @love.crysh.mixinta.anno.TypedOverwrite(method="lookup(J)J", parameters=
-                @love.crysh.mixinta.anno.ParameterMigration(parameter=0,rules=SubjectMixin.class))
+            @love.crysh.mixinta.anno.TypedOverwrite(method="lookup(J)J")
             public static long lookup(BlockPos value) { return value.value(); }
             """;
 
@@ -128,8 +127,7 @@ class TypedReferenceReturnTest {
                         package sample;
                         @org.spongepowered.asm.mixin.Mixin(value=Subject.class,remap=false)
                         public class SubjectMixin {
-                            @love.crysh.mixinta.anno.TypedOverwrite(method="position(J)J",
-                                returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                            @love.crysh.mixinta.anno.TypedOverwrite(method="position(J)J")
                             %s BlockPos position(long value){return new BlockPos(value);}
                             @love.crysh.mixinta.anno.TypeRule(love.crysh.mixinta.anno.TypeRule.Kind.ENCODE)
                             public static long encode(BlockPos value){return (int)value.value();}
@@ -182,10 +180,7 @@ class TypedReferenceReturnTest {
     @Test
     void combinesMultipleReferenceParametersAndAReferenceReturnAtOneInvocation() throws Exception {
         var fixture = fixture("return lookup(merge(position(4294967297L),position(4294967298L)));", LOOKUP + """
-                @love.crysh.mixinta.anno.TypedOverwrite(method="merge(JJ)J", parameters={
-                    @love.crysh.mixinta.anno.ParameterMigration(parameter=0,rules=SubjectMixin.class),
-                    @love.crysh.mixinta.anno.ParameterMigration(parameter=1,rules=SubjectMixin.class)},
-                    returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                @love.crysh.mixinta.anno.TypedOverwrite(method="merge(JJ)J")
                 public static BlockPos merge(BlockPos first,BlockPos second){return new BlockPos(first.value()+second.value());}
                 """, true, "private static long merge(long first,long second){return first+second;}", null);
         assertEquals(8589934595L, run(transform(fixture)));
@@ -208,8 +203,7 @@ class TypedReferenceReturnTest {
     @Test
     void followsReferenceReturnsAcrossMutuallyRecursiveReplacements() throws Exception {
         var fixture = fixture("return lookup(position(5L));", LOOKUP + """
-                @love.crysh.mixinta.anno.TypedOverwrite(method="other(J)J",returns=
-                    @love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                @love.crysh.mixinta.anno.TypedOverwrite(method="other(J)J")
                 public static BlockPos other(long value){return value==0?new BlockPos(4294967297L):position(value-1);}
                 """, true, "private static long other(long value){return value;}",
                 "public static BlockPos position(long value){return value==0?new BlockPos(4294967297L):other(value-1);}");
@@ -217,10 +211,9 @@ class TypedReferenceReturnTest {
     }
 
     @Test
-    void combinesReferenceReturnAndReturnedContainerElementMigrations() throws Exception {
+    void infersReturnedContainerElementMigrationFromGenericSignatures() throws Exception {
         var fixture = fixture("return lookup(load().remove());", LOOKUP + """
-                @love.crysh.mixinta.anno.TypedOverwrite(method="load()Ljava/util/Queue;",returns=
-                    @love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                @love.crysh.mixinta.anno.TypedOverwrite(method="load()Ljava/util/Queue;")
                 private static java.util.Queue<BlockPos> load(){
                     java.util.Queue<BlockPos> values=new java.util.ArrayDeque<>();
                     values.add(position(4294967297L));
@@ -238,15 +231,15 @@ class TypedReferenceReturnTest {
         var fixture = BytecodeFixtures.split(BytecodeFixtures.compile(Map.of(
                 "sample.Subject", "package sample; public final class Subject { public static boolean flag; public static long first(){return 1;} public static long second(){return 2;} private static long legacy(long value){return value;} public static long run(){return legacy(flag?first():second());}}",
                 "sample.BlockPos", "package sample; public record BlockPos(long value){}",
-                "sample.FirstRules", "package sample; public class FirstRules { @love.crysh.mixinta.anno.TypeRule(love.crysh.mixinta.anno.TypeRule.Kind.ENCODE) public static long encode(BlockPos value){return value.value()+10;} }",
-                "sample.SecondRules", "package sample; public class SecondRules { @love.crysh.mixinta.anno.TypeRule(love.crysh.mixinta.anno.TypeRule.Kind.ENCODE) public static long encode(BlockPos value){return value.value()+20;} }",
+                "sample.FirstRules", "package sample; @org.spongepowered.asm.mixin.Mixin(Subject.class) public class FirstRules { @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.ENCODE, overwrite=\"sample.SubjectMixin.first()Lsample/BlockPos;\") public static long encodeFirst(BlockPos value){return value.value()+10;} }",
+                "sample.SecondRules", "package sample; @org.spongepowered.asm.mixin.Mixin(Subject.class) public class SecondRules { @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.ENCODE, overwrite=\"sample.SubjectMixin.second()Lsample/BlockPos;\") public static long encodeSecond(BlockPos value){return value.value()+20;} }",
                 "sample.SubjectMixin", """
                         package sample;
                         @org.spongepowered.asm.mixin.Mixin(value=Subject.class,remap=false)
                         public class SubjectMixin {
-                            @love.crysh.mixinta.anno.TypedOverwrite(method="first()J",returns=@love.crysh.mixinta.anno.ReturnMigration(rules=FirstRules.class))
+                            @love.crysh.mixinta.anno.TypedOverwrite(method="first()J")
                             public static BlockPos first(){return new BlockPos(100);}
-                            @love.crysh.mixinta.anno.TypedOverwrite(method="second()J",returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SecondRules.class))
+                            @love.crysh.mixinta.anno.TypedOverwrite(method="second()J")
                             public static BlockPos second(){return new BlockPos(200);}
                         }
                         """)));
@@ -268,15 +261,15 @@ class TypedReferenceReturnTest {
                 "sample.Subject", "package sample; public final class Subject { public static long first(){return 1;} public static long second(){return 2;} public static long run(){return first()+second();}}",
                 "sample.BlockPos", "package sample; public record BlockPos(long value){}",
                 "sample.OtherPos", "package sample; public record OtherPos(long value){}",
-                "sample.FirstRules", "package sample; public class FirstRules { @love.crysh.mixinta.anno.TypeRule(love.crysh.mixinta.anno.TypeRule.Kind.ENCODE) public static long encode(BlockPos value){return value.value()+10;} }",
-                "sample.SecondRules", "package sample; public class SecondRules { @love.crysh.mixinta.anno.TypeRule(love.crysh.mixinta.anno.TypeRule.Kind.ENCODE) public static long encode(OtherPos value){return value.value()+20;} }",
+                "sample.FirstRules", "package sample; @org.spongepowered.asm.mixin.Mixin(Subject.class) public class FirstRules { @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.ENCODE, overwrite=\"sample.SubjectMixin.first()Lsample/BlockPos;\") public static long encodeFirst(BlockPos value){return value.value()+10;} }",
+                "sample.SecondRules", "package sample; @org.spongepowered.asm.mixin.Mixin(Subject.class) public class SecondRules { @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.ENCODE, overwrite=\"sample.SubjectMixin.second()Lsample/OtherPos;\") public static long encodeSecond(OtherPos value){return value.value()+20;} }",
                 "sample.SubjectMixin", """
                         package sample;
                         @org.spongepowered.asm.mixin.Mixin(value=Subject.class,remap=false)
                         public class SubjectMixin {
-                            @love.crysh.mixinta.anno.TypedOverwrite(method="first()J",returns=@love.crysh.mixinta.anno.ReturnMigration(rules=FirstRules.class))
+                            @love.crysh.mixinta.anno.TypedOverwrite(method="first()J")
                             public static BlockPos first(){return new BlockPos(100);}
-                            @love.crysh.mixinta.anno.TypedOverwrite(method="second()J",returns=@love.crysh.mixinta.anno.ReturnMigration(rules=SecondRules.class))
+                            @love.crysh.mixinta.anno.TypedOverwrite(method="second()J")
                             public static OtherPos second(){return new OtherPos(200);}
                         }
                         """)));
@@ -371,11 +364,10 @@ class TypedReferenceReturnTest {
     }
 
     @Test
-    void connectsAnExplicitParameterMigrationOnAContainerWriter() throws Exception {
+    void infersParameterMigrationOnAContainerWriter() throws Exception {
         var fixture = fixture("java.util.Queue<Long> values=new java.util.ArrayDeque<>(); put(values,position(4294967297L)); return lookup(values.remove());",
                 LOOKUP + """
-                @love.crysh.mixinta.anno.TypedOverwrite(method="put(Ljava/util/Queue;J)V",parameters=
-                    @love.crysh.mixinta.anno.ParameterMigration(parameter=1,rules=SubjectMixin.class))
+                @love.crysh.mixinta.anno.TypedOverwrite(method="put(Ljava/util/Queue;J)V")
                 private static void put(java.util.Queue<Long> values,BlockPos value){values.add(value.asLong());}
                 @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,
                     method="sample.BlockPos.asLong()J")
@@ -575,37 +567,20 @@ class TypedReferenceReturnTest {
     }
 
     @Test
-    void requiresAnExplicitReturnDeclaration() {
+    void infersReferenceReturnMigrationFromTheImplementationDescriptor() {
         var fixture = fixture("return position(1);", "", true);
-        var mixin = ClassFiles.read(fixture.mixins().get("sample/SubjectMixin"));
-        var method = mixin.methods.stream().filter(candidate -> candidate.name.equals("position")).findFirst().orElseThrow();
-        var annotation = method.visibleAnnotations.stream().filter(value -> value.desc.endsWith("/TypedOverwrite;")).findFirst().orElseThrow();
-        int returns = annotation.values.indexOf("returns");
-        annotation.values.remove(returns + 1);
-        annotation.values.remove(returns);
-        ClassWriter writer = new ClassWriter(0);
-        mixin.accept(writer);
-        fixture.mixins().put("sample/SubjectMixin", writer.toByteArray());
-        var failure = assertThrows(TypedOverwriteException.class, fixture::prepare);
-        assertTrue(failure.diagnostics().stream().anyMatch(diagnostic -> diagnostic.code().equals("MISSING_RETURN_VALUE_MIGRATION")));
+        assertTrue(fixture.prepare().hasRepresentationMigrations());
     }
 
     @Test
-    void reportsDuplicateReturnValueDeclarationsInTheScalarContext() {
-        var fixture = fixture("return position(1);", "", true);
-        var mixin = ClassFiles.read(fixture.mixins().get("sample/SubjectMixin"));
-        var method = mixin.methods.stream().filter(candidate -> candidate.name.equals("position")).findFirst().orElseThrow();
-        var annotation = method.visibleAnnotations.stream().filter(value -> value.desc.endsWith("/TypedOverwrite;")).findFirst().orElseThrow();
-        int returns = annotation.values.indexOf("returns") + 1;
-        var declaration = ((List<?>) annotation.values.get(returns)).getFirst();
-        annotation.values.set(returns, List.of(declaration, declaration));
-        ClassWriter writer = new ClassWriter(0);
-        mixin.accept(writer);
-        fixture.mixins().put("sample/SubjectMixin", writer.toByteArray());
-        var failure = assertThrows(TypedOverwriteException.class, fixture::prepare);
-        assertTrue(failure.diagnostics().stream().anyMatch(diagnostic -> diagnostic.code().equals("INVALID_RETURN_VALUE_MIGRATION")),
-                failure.getMessage());
-        assertFalse(failure.getMessage().contains("return container"), failure.getMessage());
+    void exposesOnlyInferredMigrationDeclarations() {
+        var methods = java.util.Arrays.stream(love.crysh.mixinta.anno.TypedOverwrite.class.getDeclaredMethods())
+                .map(java.lang.reflect.Method::getName).sorted().toList();
+        assertEquals(List.of("aliases", "constraints", "method", "remap"), methods);
+        assertThrows(ClassNotFoundException.class,
+                () -> Class.forName("love.crysh.mixinta.anno.ParameterMigration"));
+        assertThrows(ClassNotFoundException.class,
+                () -> Class.forName("love.crysh.mixinta.anno.ReturnMigration"));
     }
 
     @Test
@@ -698,8 +673,7 @@ class TypedReferenceReturnTest {
                         package sample;
                         @org.spongepowered.asm.mixin.Mixin(value=Subject.class,remap=false)
                         public class SubjectMixin {
-                            @love.crysh.mixinta.anno.TypedOverwrite(method="position(J)J", returns=
-                                @love.crysh.mixinta.anno.ReturnMigration(rules=SubjectMixin.class))
+                            @love.crysh.mixinta.anno.TypedOverwrite(method="position(J)J")
                             %s
                             @love.crysh.mixinta.anno.TypeRule(love.crysh.mixinta.anno.TypeRule.Kind.READ)
                             public static BlockPos read(BlockPos value){return java.util.Objects.requireNonNull(value);}

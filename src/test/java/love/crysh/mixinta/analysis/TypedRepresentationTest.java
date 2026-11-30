@@ -61,13 +61,12 @@ class TypedRepresentationTest {
         sources.put("sample.Subject", "package sample; public final class Subject { public static int lookup(long value){return (int)value;} public static int run(long value){return lookup(new BlockPos(value).asLong());} }");
         sources.put("sample.SubjectMixin", """
                 package sample;
-                import love.crysh.mixinta.anno.ParameterMigration;
                 import love.crysh.mixinta.anno.TypeRule;
                 import love.crysh.mixinta.anno.TypedOverwrite;
                 import org.spongepowered.asm.mixin.Mixin;
                 @Mixin(value=Subject.class, remap=false)
                 public class SubjectMixin {
-                    @TypedOverwrite(method="lookup(J)I", parameters=@ParameterMigration(parameter=0, rules=SubjectMixin.class))
+                    @TypedOverwrite(method="lookup(J)I")
                     public static int lookup(BlockPos value){return (int)value.value();}
                     @TypeRule(value=TypeRule.Kind.SOURCE, method="sample.BlockPos.asLong()J")
                     public static BlockPos keep(BlockPos value){return value;}

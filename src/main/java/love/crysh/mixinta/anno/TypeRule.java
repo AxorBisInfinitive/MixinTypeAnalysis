@@ -3,6 +3,7 @@ package love.crysh.mixinta.anno;
 import java.lang.annotation.ElementType;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
+import java.lang.annotation.Repeatable;
 import java.lang.annotation.Target;
 
 /**
@@ -12,8 +13,12 @@ import java.lang.annotation.Target;
  */
 @Target(ElementType.METHOD)
 @Retention(RetentionPolicy.RUNTIME)
+@Repeatable(TypeRule.List.class)
 public @interface TypeRule {
     Kind value();
+
+    /** 指向带有 TypedOverwrite 的源码方法，格式为类名.方法名加完整 JVM 描述符。省略时仅在同一 Mixin 类内可唯一绑定时推导。 */
+    String overwrite() default "";
 
     /** SOURCE 匹配 owner.name 和完整 JVM 描述符，owner 使用内部类名。 */
     String method() default "";
@@ -29,4 +34,11 @@ public @interface TypeRule {
     enum Kind { SOURCE, ENCODE, READ }
 
     enum Binding { RECEIVER, ARGUMENT }
+
+    /** 同一个辅助方法可通过多条规则绑定多个覆写声明。 */
+    @Target(ElementType.METHOD)
+    @Retention(RetentionPolicy.RUNTIME)
+    @interface List {
+        TypeRule[] value();
+    }
 }

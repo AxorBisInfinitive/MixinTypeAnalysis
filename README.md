@@ -68,20 +68,13 @@ public final class Main {
 
 ### MainMixin 声明
 
-`add` 通过两项 `@ParameterMigration` 和一项 `@ReturnMigration` 声明输入、输出的表示迁移。`format` 的参数也改为 `BlockPos`，使得结果不再截断。
+参数、返回值和容器元素迁移从原方法与 `@TypedOverwrite` 实现的方法签名差异推导。`add` 的两个 `long` 参数及 `long` 返回值迁移为 `BlockPos`，`format` 的参数迁移为 `BlockPos`。规则通过 `TypeRule.overwrite` 绑定到对应的覆写方法。
 
 ```java
 @Mixin(value = Main.class, remap = false)
 public class MainMixin {
 
-    @TypedOverwrite(
-            method = "add(JJ)J",
-            parameters = {
-                    @ParameterMigration(parameter = 0, rules = MainMixin.class),
-                    @ParameterMigration(parameter = 1, rules = MainMixin.class)
-            },
-            returns = @ReturnMigration(rules = MainMixin.class)
-    )
+    @TypedOverwrite(method = "add(JJ)J")
     private static BlockPos add(BlockPos a, BlockPos b) {
         return new BlockPos(
                 a.x() + b.x(),
@@ -90,20 +83,22 @@ public class MainMixin {
         );
     }
 
-    @TypedOverwrite(
-            method = "format(J)Ljava/lang/String;",
-            parameters = @ParameterMigration(parameter = 0, rules = MainMixin.class)
-    )
+    @TypedOverwrite(method = "format(J)Ljava/lang/String;")
     private static String format(BlockPos value) {
         return value.toString();
     }
 
-    @TypeRule(value = TypeRule.Kind.SOURCE, method = "love.crysh.exp.Main$BlockPos.asLong()J")
+    @TypeRule(value = TypeRule.Kind.SOURCE,
+            overwrite = "love.crysh.exp.fabric.testmod.mixin.MainMixin.add(Llove/crysh/exp/Main$BlockPos;Llove/crysh/exp/Main$BlockPos;)Llove/crysh/exp/Main$BlockPos;",
+            method = "love.crysh.exp.Main$BlockPos.asLong()J")
     private static BlockPos keep(BlockPos value) {
         return value;
     }
 
-    @TypeRule(TypeRule.Kind.READ)
+    @TypeRule(value = TypeRule.Kind.READ,
+            overwrite = "love.crysh.exp.fabric.testmod.mixin.MainMixin.add(Llove/crysh/exp/Main$BlockPos;Llove/crysh/exp/Main$BlockPos;)Llove/crysh/exp/Main$BlockPos;")
+    @TypeRule(value = TypeRule.Kind.READ,
+            overwrite = "love.crysh.exp.fabric.testmod.mixin.MainMixin.format(Llove/crysh/exp/Main$BlockPos;)Ljava/lang/String;")
     private static BlockPos read(BlockPos value) {
         return Objects.requireNonNull(value);
     }
@@ -158,12 +153,12 @@ private static String format(BlockPos value) {
 | 注解                  | 作用                                       |
 | --------------------- | ------------------------------------------ |
 | `@TypedOverwrite`     | 指定原方法名和 JVM 描述符，以及替换实现    |
-| `@ParameterMigration` | 为某个参数指定表示规则类                   |
-| `@ReturnMigration`    | 为普通返回值或返回容器元素指定表示规则类   |
 | `@TypeRule`           | 声明 `SOURCE`、`READ` 或 `ENCODE` 规则     |
 | `@ContainerRule`      | 描述自定义容器的分配、读写、清空或视图行为 |
 
-`method` 使用原方法名和完整 JVM 描述符，例如 `add(JJ)J`。参数迁移通过 `parameters` 声明，普通返回值和返回容器元素迁移通过 `returns` 声明。普通引用返回值迁移目前支持 `long -> object`，参数数量及其他类型变化需符合当前支持范围。容器规则是对容器实际行为的契约，规则结构会被检查，行为正确性由规则作者负责。
+`@TypedOverwrite.method` 使用原方法名和完整 JVM 描述符，例如 `add(JJ)J`。参数位置按 JVM 描述符顺序由签名差异推导，规则无需重复声明参数索引或迁移类别。`@TypeRule.overwrite` 使用实现方法的类名、方法名和完整 JVM 描述符，例如 `example.mixin.SubjectMixin.add(Lexample/BlockPos;Lexample/BlockPos;)Lexample/BlockPos;`。规则与覆写位于同一个 Mixin，且能够唯一推导绑定时可以省略 `overwrite`。跨类规则需显式填写绑定。一个辅助方法可以重复标注多个 `@TypeRule`，分别绑定到多个覆写。
+
+普通引用参数和返回值迁移目前支持 `long -> object`。返回容器元素迁移根据泛型签名差异推导。参数数量及其他类型变化需符合当前支持范围。容器规则是对容器实际行为的契约，规则结构会被检查，行为正确性由规则作者负责。
 
 ## Fabric 接入
 

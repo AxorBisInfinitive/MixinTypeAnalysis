@@ -71,7 +71,6 @@ class DispatchPremisesTest {
         sources.put("sample.Pos", "package sample;public record Pos(long value){public long asLong(){return value;}}");
         sources.put("sample.SubjectMixin", "package sample;@org.spongepowered.asm.mixin.Mixin(Subject.class)public class SubjectMixin {"
                 + "@love.crysh.mixinta.anno.TypedOverwrite(method=\"value(" + descriptor + ")I\""
-                + (representation ? ",parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0,rules=SubjectMixin.class)" : "")
                 + ")public int value(" + (representation ? "Pos" : "double") + " x){return 2;}"
                 + (representation ? """
                     @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,method="sample.Pos.asLong()J")

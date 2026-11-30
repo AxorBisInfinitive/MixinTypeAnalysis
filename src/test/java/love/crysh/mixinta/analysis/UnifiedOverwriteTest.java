@@ -27,21 +27,18 @@ class UnifiedOverwriteTest {
         sources.put("caller.Caller", "package caller; public class Caller {public static int run(){return hidden.Subject.value("
                 + (reference ? "new api.Pos(3).asLong()" : "3") + ");}}");
         sources.put("api.Pos", "package api; public record Pos(long value){public long asLong(){return value;}}");
-        sources.put("rules.Rules", """
-                package rules; public class Rules {
-                    @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE, method="api.Pos.asLong()J")
-                    public static api.Pos keep(api.Pos value){return value;}
-                    @love.crysh.mixinta.anno.TypeRule(love.crysh.mixinta.anno.TypeRule.Kind.READ)
-                    public static api.Pos read(api.Pos value){return java.util.Objects.requireNonNull(value);}
+        if (reference) sources.put("api.PosMixin", """
+                package api; @org.spongepowered.asm.mixin.Mixin(Pos.class) public class PosMixin {
+                    @love.crysh.mixinta.anno.TypedOverwrite(method="asLong()J")
+                    public Pos asLong(){return (Pos)(Object)this;}
                 }
                 """);
         sources.put("hidden.ParentMixin", """
                 package hidden; @org.spongepowered.asm.mixin.Mixin(Parent.class) public class ParentMixin {
-                    @love.crysh.mixinta.anno.TypedOverwrite(method="value(%s)I"%s)
+                    @love.crysh.mixinta.anno.TypedOverwrite(method="value(%s)I")
                     public static int value(%s x){return %s+1;}
                 }
-                """.formatted(reference ? "J" : "I", reference
-                        ? ", parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0,rules=rules.Rules.class)" : "",
+                """.formatted(reference ? "J" : "I",
                         reference ? "api.Pos" : "double", reference ? "(int)x.value()" : "(int)x"));
         var fixture = BytecodeFixtures.split(BytecodeFixtures.compile(sources));
         assertEquals(3, BytecodeFixtures.loader(fixture.originals()).loadClass("caller.Caller").getMethod("run").invoke(null));
@@ -404,7 +401,7 @@ class UnifiedOverwriteTest {
                 package sample;
                 import love.crysh.mixinta.anno.*;
                 @org.spongepowered.asm.mixin.Mixin(Subject.class) public class SubjectMixin {
-                    @TypedOverwrite(method="lookup(J)I", parameters=@ParameterMigration(parameter=0,rules=SubjectMixin.class))
+                    @TypedOverwrite(method="lookup(J)I")
                     public static int lookup(BlockPos value){return (int)value.value();}
                     @TypeRule(value=TypeRule.Kind.SOURCE,method="sample.BlockPos.asLong()J")
                     private static BlockPos keep(BlockPos value){return value;}
@@ -477,7 +474,7 @@ class UnifiedOverwriteTest {
                         package sample;
                         import love.crysh.mixinta.anno.*;
                         @org.spongepowered.asm.mixin.Mixin(Parent.class) public class ParentMixin {
-                            @TypedOverwrite(method="lookup(J)I",parameters=@ParameterMigration(parameter=0,rules=ParentMixin.class))
+                            @TypedOverwrite(method="lookup(J)I")
                             public static int lookup(BlockPos value){return (int)value.value();}
                             @TypeRule(value=TypeRule.Kind.SOURCE,method="sample.BlockPos.asLong()J")
                             private static BlockPos keep(BlockPos value){return value;}

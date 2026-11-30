@@ -71,16 +71,22 @@ class TypedCustomContainerTest {
         extra.put("sample.BlockPos", "package sample; public record BlockPos(long value) { public long asLong() { return value; } }");
         extra.put("sample.Box", BOX);
         extra.put("sample.BoxView", "package sample; public final class BoxView<T> { private final Box<T> box; public BoxView(Box<T> box){this.box=box;} public T get(int index){return box.get(index);} }");
-        extra.put("sample.Rules", "package sample; import love.crysh.mixinta.anno.ContainerRule; " + declarations + " public class Rules {" + HELPERS + "}");
-        return BytecodeFixtures.fixture("""
+        extra.put("sample.Subject", "package sample; public final class Subject {" + """
                 public static int sources;
                 public static BlockPos position(long value) { sources++; return new BlockPos(value); }
                 public static int lookup(long value) { return (int)value; }
                 public static long run(boolean flag) {
-                """ + body + "}" + members, """
-                @TypedOverwrite(method="lookup(J)I", parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0, rules=Rules.class))
+                """ + body + "}" + members + "}");
+        extra.put("sample.SubjectMixin", """
+                package sample;
+                import love.crysh.mixinta.anno.ContainerRule;
+                import love.crysh.mixinta.anno.TypedOverwrite;
+                @org.spongepowered.asm.mixin.Mixin(value=Subject.class, remap=false)
+                """ + declarations + " public class SubjectMixin {" + """
+                @TypedOverwrite(method="lookup(J)I")
                 public static int lookup(BlockPos value) { return (int)value.value(); }
-                """, extra);
+                """ + HELPERS + "}");
+        return BytecodeFixtures.split(BytecodeFixtures.compile(extra));
     }
 
     static Stream<String> programs() {
@@ -261,12 +267,13 @@ class TypedCustomContainerTest {
         assertEquals(2, failure.diagnostics().stream().filter(diagnostic -> diagnostic.code().equals("INVALID_CONTAINER_RULE")).count());
         var conflicting = fixture("Box<Long> box = new Box<>(); box.put(position(12).asLong()); return lookup(box.get(0)) + other(3L);",
                 "public static int other(long value){return (int)value;}", MODELS, Map.of(
-                        "sample.OtherRules", "package sample; import love.crysh.mixinta.anno.ContainerRule; @ContainerRule(method=\"sample.Box.get(I)Ljava/lang/Object;\", operation=ContainerRule.Operation.READ_REMOVE) public class OtherRules {}",
                         "sample.OtherMixin", """
                                 package sample;
                                 @org.spongepowered.asm.mixin.Mixin(value=Subject.class, remap=false)
+                                @love.crysh.mixinta.anno.ContainerRule(method="sample.Box.get(I)Ljava/lang/Object;",
+                                    operation=love.crysh.mixinta.anno.ContainerRule.Operation.READ_REMOVE)
                                 public class OtherMixin {
-                                    @love.crysh.mixinta.anno.TypedOverwrite(method="other(J)I", parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0, rules=OtherRules.class))
+                                    @love.crysh.mixinta.anno.TypedOverwrite(method="other(J)I")
                                     public static int other(BlockPos value) { return (int)value.value(); }
                                 }
                                 """));
@@ -285,7 +292,7 @@ class TypedCustomContainerTest {
                 @org.spongepowered.asm.mixin.Mixin(value=Subject.class, remap=false)
                 """ + MODELS + """
                 public class SubjectMixin {
-                    @love.crysh.mixinta.anno.TypedOverwrite(method="lookup(J)I", parameters=@love.crysh.mixinta.anno.ParameterMigration(parameter=0, rules=SubjectMixin.class))
+                    @love.crysh.mixinta.anno.TypedOverwrite(method="lookup(J)I")
                     public static int lookup(BlockPos value) { return (int)value.value(); }
                 """ + HELPERS + "}",
                 "sample.BlockPos", "package sample; public record BlockPos(long value) { public long asLong(){return value;} }",
