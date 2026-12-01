@@ -1801,8 +1801,10 @@ class TypedOverwriteIT {
         int rules = REFERENCE_MIXIN.indexOf("@love.crysh.mixinta.anno.TypeRule");
         Map<String, String> declarations = new LinkedHashMap<>();
         declarations.put("SubjectMixin", mixin("SubjectMixin", 1000,
-                REFERENCE_MIXIN.substring(0, rules).replace("rules=SubjectMixin.class", "rules=RulesMixin.class")));
-        declarations.put("RulesMixin", mixin("RulesMixin", 1000, REFERENCE_MIXIN.substring(rules)));
+                REFERENCE_MIXIN.substring(0, rules)));
+        String ruleBinding = MIXIN_PACKAGE + ".SubjectMixin.lookup(Llove/crysh/exp/BlockPos;)I";
+        String ruleMethods = bindRulesToOverwrite(REFERENCE_MIXIN.substring(rules), ruleBinding);
+        declarations.put("RulesMixin", mixin("RulesMixin", 1000, ruleMethods));
         Map<String, String> helpers = new LinkedHashMap<>();
         if (partialTargets) {
             app.put("love.crysh.exp.OtherSubject", "package love.crysh.exp; public class OtherSubject { }");
@@ -2199,7 +2201,7 @@ class TypedOverwriteIT {
     @ParameterizedTest
     @ValueSource(strings = {"mixin", "external", "invalid", "escape"})
     void usesCustomContainerContractsThroughRuntime(String scenario) throws Exception {
-        String declarations = """
+        String containerDeclarations = """
                 @love.crysh.mixinta.anno.ContainerRule(method="love.crysh.exp.Box.<init>()V", operation=love.crysh.mixinta.anno.ContainerRule.Operation.ALLOCATE)
                 @love.crysh.mixinta.anno.ContainerRule(method="love.crysh.exp.Box.put(Ljava/lang/Object;)V", operation=love.crysh.mixinta.anno.ContainerRule.Operation.WRITE, parameter=%d)
                 @love.crysh.mixinta.anno.ContainerRule(method="love.crysh.exp.Box.get(I)Ljava/lang/Object;", operation=love.crysh.mixinta.anno.ContainerRule.Operation.READ)
@@ -2262,18 +2264,22 @@ class TypedOverwriteIT {
                     }
                 }
                 """);
-        String source = mixin("SubjectMixin", 1000, REFERENCE_MIXIN);
-        Map<String, String> helpers = Map.of();
-        if (scenario.equals("external")) {
-            source = source.replace("rules=SubjectMixin.class", "rules=fixture.Rules.class");
-            String rules = "package fixture; " + declarations + " public class Rules {"
-                    + REFERENCE_MIXIN.substring(REFERENCE_MIXIN.indexOf("@love.crysh.mixinta.anno.TypeRule"))
-                    .replace("private static", "public static") + "}";
-            helpers = Map.of("fixture.Rules", rules);
+        int firstRule = REFERENCE_MIXIN.indexOf("@love.crysh.mixinta.anno.TypeRule");
+        String overwrites = REFERENCE_MIXIN.substring(0, firstRule);
+        String binding = MIXIN_PACKAGE + ".SubjectMixin.lookup(Llove/crysh/exp/BlockPos;)I";
+        String ruleMethods = REFERENCE_MIXIN.substring(firstRule);
+        Map<String, String> mixins;
+        if (scenario.equals("mixin")) {
+            String subjectMixin = mixin("SubjectMixin", 1000, overwrites + ruleMethods)
+                    .replace("public class SubjectMixin", containerDeclarations + " public class SubjectMixin");
+            mixins = Map.of("SubjectMixin", subjectMixin);
         } else {
-            source = source.replace("public class SubjectMixin", declarations + " public class SubjectMixin");
+            String boundRuleMethods = bindRulesToOverwrite(ruleMethods, binding);
+            String ruleMixin = mixin("RulesMixin", 1000, boundRuleMethods)
+                    .replace("public class RulesMixin", containerDeclarations + " public class RulesMixin");
+            mixins = Map.of("SubjectMixin", mixin("SubjectMixin", 1000, overwrites), "RulesMixin", ruleMixin);
         }
-        Result result = launch(app, Map.of("SubjectMixin", source), List.of(), helpers);
+        Result result = launch(app, mixins, List.of());
         if (scenario.equals("invalid")) {
             result.failure("INVALID_CONTAINER_RULE", "Invalid erased element parameter");
         } else if (scenario.equals("escape")) {
@@ -2661,6 +2667,16 @@ class TypedOverwriteIT {
         int separator = qualifiedName.lastIndexOf('.');
         return "package " + qualifiedName.substring(0, separator) + "; @org.spongepowered.asm.mixin.Mixin(targets=\"" + SUBJECT
                 + "\", remap=false, priority=" + priority + ") public class " + qualifiedName.substring(separator + 1) + " {" + body + "}";
+    }
+
+    private static String bindRulesToOverwrite(String rules, String overwrite) {
+        return rules
+                .replace("@love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE, method=\"love.crysh.exp.BlockPos.asLong()J\")",
+                        "@love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE, method=\"love.crysh.exp.BlockPos.asLong()J\", overwrite=\"" + overwrite + "\")")
+                .replace("@love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.ENCODE)",
+                        "@love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.ENCODE, overwrite=\"" + overwrite + "\")")
+                .replace("@love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.READ)",
+                        "@love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.READ, overwrite=\"" + overwrite + "\")");
     }
 
     private Result launch(Map<String, String> app, Map<String, String> mixins, List<String> vmOptions) throws Exception {
