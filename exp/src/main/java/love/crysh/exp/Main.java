@@ -1,49 +1,66 @@
 package love.crysh.exp;
 
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
-
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public final class Main {
     private static final Logger LOGGER = LoggerFactory.getLogger("Exp");
+    private static boolean reverseOperands;
+    private static boolean verifyAlternatePath;
 
     private Main() {
     }
 
     public static void main(String[] args) {
-        Map<String, Long> inputs = new HashMap<>();
-        inputs.put("a", new BlockPos(33554431, 2047, -33554432).asLong());
-        inputs.put("b", new BlockPos(1, 1, -1).asLong());
-        inputs.put("c", new BlockPos(-10, 20, 30).asLong());
-        inputs.put("d", new BlockPos(3, -5, -7).asLong());
-        inputs.put("e", new BlockPos(553434453, 12550821, 25101648).asLong());
-        inputs.put("f", new BlockPos(114514, -5201314, 1119).asLong());
+        BlockPos a = new BlockPos(33554431, 2047, -33554432);
+        BlockPos b = new BlockPos(1, 1, -1);
+        BlockPos c = new BlockPos(-10, 20, 30);
+        BlockPos d = new BlockPos(3, -5, -7);
+        BlockPos e = new BlockPos(553434453, 12550821, 25101648);
+        BlockPos f = new BlockPos(114514, -5201314, 1119);
 
-        List<Long> results = new ArrayList<>();
-        long first = add(inputs.get("a"), inputs.get("b"));
-        long second = add(inputs.get("c"), inputs.get("d"));
-        long third = add(inputs.get("e"), inputs.get("f"));
-        results.add(first);
-        results.add(second);
-        results.add(third);
-        LOGGER.info("Results: {}, {}, {}", format(results.get(0)), format(results.get(1)), format(results.get(2)));
+        reverseOperands = false;
+        verifyAlternatePath = false;
+        long first = add(a.asLong(), b.asLong());
+        reverseOperands = true;
+        verifyAlternatePath = false;
+        long second = add(c.asLong(), d.asLong());
+        reverseOperands = true;
+        verifyAlternatePath = true;
+        long third = add(e.asLong(), f.asLong());
+        LOGGER.info("Results: {}, {}, {}", BlockPos.of(first), BlockPos.of(second), BlockPos.of(third));
     }
 
     private static long add(long a, long b) {
+        long left = a;
+        long right = b;
+        if (reverseOperands) {
+            long temporary = left;
+            left = right;
+            right = temporary;
+        }
+
+        long result;
+        if (verifyAlternatePath) {
+            result = legacyAdd(left, right);
+            if (reverseOperands) {
+                result = legacyAdd(right, left);
+            }
+        } else if (reverseOperands) {
+            result = legacyAdd(right, left);
+        } else {
+            result = legacyAdd(left, right);
+        }
+        return result;
+    }
+
+    private static long legacyAdd(long a, long b) {
         BlockPos left = BlockPos.of(a);
         BlockPos right = BlockPos.of(b);
         return new BlockPos(
                 left.x() + right.x(),
                 left.y() + right.y(),
                 left.z() + right.z()).asLong();
-    }
-
-    private static String format(long packed) {
-        return BlockPos.of(packed).toString();
     }
 
     public record BlockPos(int x, int y, int z) {

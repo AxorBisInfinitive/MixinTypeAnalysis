@@ -1,9 +1,12 @@
 package love.crysh.mixinta.analysis;
 
 import love.crysh.mixinta.analysis.declaration.Migration;
+import love.crysh.mixinta.analysis.declaration.AlgorithmRuleReader;
 import love.crysh.mixinta.analysis.declaration.MixinAnnotations;
 import love.crysh.mixinta.analysis.declaration.OverwriteBinding;
 import love.crysh.mixinta.analysis.declaration.OverwriteDeclaration;
+import love.crysh.mixinta.analysis.declaration.ParameterRewriteBinding;
+import love.crysh.mixinta.analysis.declaration.ParameterRewriteReader;
 import love.crysh.mixinta.analysis.declaration.RepresentationMigration;
 import love.crysh.mixinta.analysis.declaration.RepresentationRuleReader;
 import love.crysh.mixinta.bytecode.ClassByteSource;
@@ -78,6 +81,7 @@ public final class TypedOverwriteAnalyzer {
         Map<String, ClassNode> mixins = AnalysisClassReader.readAll(ClassFiles.snapshot(mixinClasses), diagnostics);
         ClassHierarchy hierarchy = new ClassHierarchy(targets, resources);
         List<Migration> migrations = new ArrayList<>();
+        List<ParameterRewriteBinding> parameterRewrites = new ArrayList<>();
         List<OverwriteBinding> bindings = new ArrayList<>();
         Set<MethodKey> claimed = new HashSet<>();
         Set<MethodKey> implementations = new HashSet<>();
@@ -178,13 +182,30 @@ public final class TypedOverwriteAnalyzer {
                 }
                 method.access = preparedAccess;
             }
+            List<ParameterRewriteBinding> rewriteBindings = ParameterRewriteReader.read(mixin, targetNames, targets,
+                    hierarchy, mappings, diagnostics);
+            for (ParameterRewriteBinding binding : rewriteBindings) {
+                MethodNode declarationMethod = ClassFiles.findMethod(mixin, binding.declaration().name(),
+                        binding.declaration().descriptor());
+                List<RepresentationMigration> representations = RepresentationRuleReader.read(binding.original(),
+                        declarationMethod, mixin.name, targets, mixins, hierarchy, diagnostics, effectiveTargets);
+                binding = new ParameterRewriteBinding(binding.declaration(), binding.original(), binding.implementation(),
+                        binding.access(), binding.remap(), AlgorithmRuleReader.read(binding,
+                                new ArrayList<>(mixins.values()), hierarchy, diagnostics));
+                if (!claimed.add(binding.original())) {
+                    diagnostics.add(problem("DUPLICATE_TARGET", binding.declaration(), binding.original().toString()));
+                    continue;
+                }
+                parameterRewrites.add(binding);
+                migrations.add(new Migration(binding.original(), binding.implementation(), binding.access(), representations));
+            }
             if (diagnostics.isEmpty()) OverwriteDeclaration.project(mixin, declarations);
         }
         validateFinalIdentities(targets, bindings, diagnostics);
         TypedOverwriteException.throwIfErrors(diagnostics);
         Map<String, byte[]> preparedMixins = new LinkedHashMap<>();
         mixins.forEach((name, node) -> preparedMixins.put(name, ClassFiles.write(node)));
-        return new PreparedOverwrites(originalSnapshot, preparedMixins, bindings, migrations, resources);
+        return new PreparedOverwrites(originalSnapshot, preparedMixins, bindings, migrations, parameterRewrites, resources);
     }
 
     private MethodNode findTarget(ClassNode target, MethodNode implementation, AnnotationNode annotation,

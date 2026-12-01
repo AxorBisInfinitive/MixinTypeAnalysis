@@ -230,8 +230,9 @@ public final class RepresentationRuleReader {
         String current = declarationKey(mixin.name, implementation);
         List<String> candidates = new ArrayList<>();
         for (MethodNode method : mixin.methods) {
-            if (ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_OVERWRITE) == null) continue;
             AnnotationNode annotation = ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_OVERWRITE);
+            if (annotation == null) annotation = ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_REWRITE_PARAMETER);
+            if (annotation == null) continue;
             String selector = (String) ClassFiles.value(annotation, "method", "");
             int separator = selector.indexOf('(');
             String name = separator < 0 ? method.name : selector.substring(0, separator);
@@ -280,6 +281,7 @@ public final class RepresentationRuleReader {
             List<AnnotationNode> helperRules = ruleAnnotations(helper);
             if (helperRules.isEmpty()) continue;
             for (AnnotationNode rule : helperRules) {
+                if ("ALGORITHM".equals(enumValue(rule, "value", ""))) continue;
                 if (bindingKey != null) {
                     String declaredBinding = (String) ClassFiles.value(rule, "overwrite", "");
                     if (declaredBinding.isEmpty() ? !allowUnbound : !declaredBinding.equals(bindingKey)) continue;

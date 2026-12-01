@@ -40,6 +40,32 @@ class TypedOverwriteIT {
             private static love.crysh.exp.BlockPos read(love.crysh.exp.BlockPos value){return java.util.Objects.requireNonNull(value);}
             """;
 
+    @Test
+    void rewritesAStaticConsumerInsideTheOriginalMethodWithFabric() throws Exception {
+        Result result = launch(Map.of(
+                "love.crysh.exp.BlockPos", "package love.crysh.exp; public record BlockPos(long value) { public long asLong() { return value; } }",
+                "love.crysh.exp.Value", "package love.crysh.exp; public record Value(long value) {}",
+                "love.crysh.exp.LegacyStorage", "package love.crysh.exp; public final class LegacyStorage { public static Value load(long value) { return new Value(value); } }",
+                "love.crysh.exp.Subject", "package love.crysh.exp; public final class Subject { private static Value load(long value) { before(); return LegacyStorage.load(value); } private static void before() { System.out.println(\"PRESERVED_BODY\"); } public static Value run() { return load(new BlockPos(7L).asLong()); } }",
+                "love.crysh.exp.Main", "package love.crysh.exp; public final class Main { public static void main(String[] args) { System.out.println(\"BUSINESS_EXECUTED\"); System.out.println(\"RESULT=\" + Subject.run().value()); } }"),
+                Map.of("SubjectMixin", mixin("SubjectMixin", 1000, """
+                        @love.crysh.mixinta.anno.TypedRewriteParameter(method="load(J)Llove/crysh/exp/Value;", remap=false)
+                        private static love.crysh.exp.Value load(love.crysh.exp.BlockPos position) { return null; }
+
+                        @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.ALGORITHM,
+                                method="love/crysh/exp/LegacyStorage.load(J)Llove/crysh/exp/Value;")
+                        private static love.crysh.exp.Value loadPosition(love.crysh.exp.BlockPos position) {
+                            return new love.crysh.exp.Value(position.value() + 100);
+                        }
+
+                        @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,
+                                method="love.crysh.exp.BlockPos.asLong()J")
+                        private static love.crysh.exp.BlockPos keep(love.crysh.exp.BlockPos position) { return position; }
+                        """)), List.of());
+        result.success();
+        result.contains("BUSINESS_EXECUTED", "PRESERVED_BODY", "RESULT=107");
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void migratesReferenceReturnAcrossClassesAndContainerHelpers(boolean export) throws Exception {

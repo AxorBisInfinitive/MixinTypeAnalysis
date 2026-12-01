@@ -33,8 +33,9 @@ final class DeclarationProtection {
         Set<Selector> selectors = new LinkedHashSet<>();
         for (var method : mixin.methods) {
             var annotation = ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_OVERWRITE);
-            if (annotation == null) continue;
-            String selector = (String) ClassFiles.value(annotation, "method", "");
+            var rewrite = ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_REWRITE_PARAMETER);
+            if (annotation == null && rewrite == null) continue;
+            String selector = (String) ClassFiles.value(annotation == null ? rewrite : annotation, "method", "");
             int descriptor = selector.indexOf('(');
             if (descriptor > 0) {
                 String original = selector.substring(descriptor);

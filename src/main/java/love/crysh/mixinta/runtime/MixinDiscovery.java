@@ -30,7 +30,7 @@ import java.util.Set;
 final class MixinDiscovery {
     record Candidate(Object identity, IMixinConfig configuration, String name, byte[] original) { }
 
-    private record Registration(List<String> targets, List<OverwriteDeclaration> declarations) { }
+    private record Registration(List<String> targets, List<OverwriteDeclaration> declarations, List<MethodKey> rewriteMethods) { }
     private record MappingQuery(MethodKey declaration, MethodKey reference) { }
     private record MixinBinding(Object identity, int priority, String name) { }
     private record ConfigurationState(int priority, MixinEnvironment environment, String mixinPackage,
@@ -142,8 +142,10 @@ final class MixinDiscovery {
     boolean allowsStatic(Object info, String target, MethodNode method) {
         Registration registration = registrations.get(info);
         return registration != null && registration.targets().contains(target)
-                && registration.declarations().stream().anyMatch(declaration -> declaration.temporaryName().equals(method.name)
-                        && declaration.source().descriptor().equals(method.desc));
+                && (registration.declarations().stream().anyMatch(declaration -> declaration.temporaryName().equals(method.name)
+                        && declaration.source().descriptor().equals(method.desc))
+                || registration.rewriteMethods().stream().anyMatch(declaration -> declaration.name().equals(method.name)
+                        && declaration.descriptor().equals(method.desc)));
     }
 
     Bindings bind(ConfigurationSnapshot configurationSnapshot) throws ReflectiveOperationException {
@@ -195,7 +197,11 @@ final class MixinDiscovery {
             if (!declarations.isEmpty() && !declarations.equals(validationModes.get(candidate.identity()))) {
                 throw new IllegalStateException("DECLARATION_VALIDATION_CHANGED " + candidate.name());
             }
-            registrations.put(candidate.identity(), new Registration(bindings.targets().get(candidate.name()), declarations));
+            List<MethodKey> rewriteMethods = ClassFiles.read(candidate.original()).methods.stream()
+                    .filter(method -> ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_REWRITE_PARAMETER) != null)
+                    .map(method -> new MethodKey(candidate.name(), method.name, method.desc))
+                    .toList();
+            registrations.put(candidate.identity(), new Registration(bindings.targets().get(candidate.name()), declarations, rewriteMethods));
             for (MethodNode method : ClassFiles.read(candidate.original()).methods) {
                 var annotation = ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_OVERWRITE);
                 if (annotation == null) continue;
@@ -314,7 +320,8 @@ final class MixinDiscovery {
 
     static boolean hasDeclarations(ClassNode node) {
         return node.methods.stream().anyMatch(method ->
-                ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_OVERWRITE) != null);
+                ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_OVERWRITE) != null
+                        || ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_REWRITE_PARAMETER) != null);
     }
 
     static boolean isMixin(ClassNode node) {

@@ -3,6 +3,7 @@ package love.crysh.mixinta.analysis;
 import love.crysh.mixinta.analysis.declaration.Migration;
 import love.crysh.mixinta.analysis.plan.CallSite;
 import love.crysh.mixinta.analysis.plan.MethodOverwritePlan;
+import love.crysh.mixinta.analysis.plan.ParameterRewritePlan;
 import love.crysh.mixinta.analysis.plan.RepresentationPlan;
 import love.crysh.mixinta.analysis.plan.RepresentationPlanApplier;
 import love.crysh.mixinta.analysis.plan.ReturnSite;
@@ -51,6 +52,7 @@ public final class TransformationPlan {
     private final List<CallSite> calls;
     private final List<ReturnSite> returns;
     private final List<RepresentationPlan> representationPlans;
+    private final List<ParameterRewritePlan> parameterRewritePlans;
     private final ClassByteSource resources;
     private final Set<String> overwriteClasses;
     private final Set<MethodKey> temporaryMethods;
@@ -58,13 +60,15 @@ public final class TransformationPlan {
 
     TransformationPlan(Map<String, byte[]> classes, List<Migration> migrations, List<CallSite> calls,
             List<ReturnSite> returns,
-            List<RepresentationPlan> representationPlans, MethodOverwritePlan methodOverwrites, Set<String> overwriteClasses,
+            List<RepresentationPlan> representationPlans, List<ParameterRewritePlan> parameterRewritePlans,
+            MethodOverwritePlan methodOverwrites, Set<String> overwriteClasses,
             ClassByteSource resources) {
         this.classes = ClassFiles.snapshot(classes);
         this.migrations = List.copyOf(migrations);
         this.calls = List.copyOf(calls);
         this.returns = List.copyOf(returns);
         this.representationPlans = List.copyOf(representationPlans);
+        this.parameterRewritePlans = List.copyOf(parameterRewritePlans);
         this.resources = resources;
         this.overwriteClasses = Set.copyOf(overwriteClasses);
         this.temporaryMethods = methodOverwrites.temporaryMethods();
@@ -79,6 +83,7 @@ public final class TransformationPlan {
     public Set<String> modifiedClasses() {
         Set<String> modified = new HashSet<>(overwriteClasses);
         migrations.forEach(value -> modified.add(value.original().owner()));
+        parameterRewritePlans.forEach(value -> modified.add(value.binding().original().owner()));
         calls.forEach(value -> modified.add(value.caller().owner()));
         returns.forEach(value -> modified.add(value.caller().owner()));
         for (RepresentationPlan plan : representationPlans) {
@@ -111,6 +116,8 @@ public final class TransformationPlan {
         Map<String, ClassNode> nodes = AnalysisClassReader.readAll(classes, diagnostics);
         TypedOverwriteException.throwIfErrors(diagnostics);
         methodOverwrites.apply(nodes, resources);
+        for (ParameterRewritePlan plan : parameterRewritePlans) plan.apply(nodes, diagnostics);
+        TypedOverwriteException.throwIfErrors(diagnostics);
         Map<MethodKey, AbstractInsnNode[]> originalInstructions = new HashMap<>();
         Map<MethodKey, Integer> temporaryBases = new HashMap<>();
         Set<String> modified = modifiedClasses();

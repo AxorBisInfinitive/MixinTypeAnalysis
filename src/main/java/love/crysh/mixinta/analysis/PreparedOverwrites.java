@@ -4,6 +4,7 @@ import love.crysh.mixinta.analysis.container.ContainerContract;
 import love.crysh.mixinta.analysis.container.ContainerAnalysis;
 import love.crysh.mixinta.analysis.declaration.ContainerRuleReader;
 import love.crysh.mixinta.analysis.declaration.Migration;
+import love.crysh.mixinta.analysis.declaration.ParameterRewriteBinding;
 import love.crysh.mixinta.bytecode.InputSymbols;
 import love.crysh.mixinta.bytecode.MethodLinkage;
 import love.crysh.mixinta.analysis.declaration.OverwriteBinding;
@@ -14,6 +15,7 @@ import love.crysh.mixinta.analysis.plan.CallSite;
 import love.crysh.mixinta.analysis.plan.ReturnSite;
 import love.crysh.mixinta.analysis.plan.RepresentationPlan;
 import love.crysh.mixinta.analysis.plan.MethodOverwritePlan;
+import love.crysh.mixinta.analysis.plan.ParameterRewritePlan;
 import love.crysh.mixinta.analysis.representation.RepresentationBatch;
 import love.crysh.mixinta.analysis.representation.PrimitiveReturnContainerPlanner;
 import love.crysh.mixinta.analysis.plan.RepresentationPlanMerger;
@@ -49,16 +51,19 @@ public final class PreparedOverwrites {
     private final Map<String, byte[]> originals;
     private final Map<String, byte[]> mixins;
     private final List<Migration> migrations;
+    private final List<ParameterRewriteBinding> parameterRewrites;
     private final List<OverwriteBinding> bindings;
     private final ClassByteSource resources;
     private final Set<MethodKey> finalizedMethods;
     private final Set<MethodKey> introducedDefaultMethods;
 
     PreparedOverwrites(Map<String, byte[]> originals, Map<String, byte[]> mixins,
-            List<OverwriteBinding> bindings, List<Migration> migrations, ClassByteSource resources) {
+            List<OverwriteBinding> bindings, List<Migration> migrations,
+            List<ParameterRewriteBinding> parameterRewrites, ClassByteSource resources) {
         this.originals = ClassFiles.snapshot(originals);
         this.mixins = ClassFiles.snapshot(mixins);
         this.migrations = List.copyOf(migrations);
+        this.parameterRewrites = List.copyOf(parameterRewrites);
         this.bindings = List.copyOf(bindings);
         this.resources = resources;
         Map<String, ClassNode> targetNodes = new HashMap<>();
@@ -87,6 +92,8 @@ public final class PreparedOverwrites {
     public boolean hasOverwrites() { return !bindings.isEmpty(); }
 
     public List<OverwriteBinding> bindings() { return bindings; }
+
+    public List<ParameterRewriteBinding> parameterRewrites() { return parameterRewrites; }
 
     /** 返回新增或扩大的实例 final 约束，运行时须检查完整候选输入及迟到定义。 */
     public Set<MethodKey> finalizedMethods() { return finalizedMethods; }
@@ -122,18 +129,39 @@ public final class PreparedOverwrites {
             MethodNode original = ClassFiles.findMethod(owner, binding.original().name(), binding.original().descriptor());
             TypedOverwriteAnalyzer.validateMigrationDispatch(owner, original, binding.original(), inputHierarchy, diagnostics);
         }
+        for (ParameterRewriteBinding binding : parameterRewrites) {
+            ClassNode owner = nodes.get(binding.original().owner());
+            MethodNode original = owner == null ? null
+                    : ClassFiles.findMethod(owner, binding.original().name(), binding.original().descriptor());
+            if (original != null) TypedOverwriteAnalyzer.validateMigrationDispatch(owner, original, binding.declaration(), inputHierarchy, diagnostics);
+        }
         TypedOverwriteException.throwIfErrors(diagnostics);
         Map<MethodKey, MethodKey> identities = new HashMap<>();
         bindings.forEach(binding -> {
             identities.put(binding.original(), binding.replacement());
             identities.put(binding.staged(), binding.replacement());
         });
+        parameterRewrites.forEach(binding -> {
+            identities.put(binding.original(), binding.implementation());
+            identities.put(binding.declaration(), binding.implementation());
+        });
         InputSymbols inputSymbols = InputSymbols.freeze(nodes,
-                bindings.stream().map(OverwriteBinding::original).collect(java.util.stream.Collectors.toSet()), identities, inputHierarchy);
+                migrations.stream().map(Migration::original).collect(java.util.stream.Collectors.toSet()), identities, inputHierarchy);
         inputSymbols.validateForms(identities.keySet(), inputHierarchy, diagnostics);
         TypedOverwriteException.throwIfErrors(diagnostics);
         MethodOverwritePlan methodOverwrites = new MethodOverwritePlan(bindings);
-        Set<String> overwrites = methodOverwrites.apply(nodes, resources);
+        Set<String> overwrites = new java.util.LinkedHashSet<>(methodOverwrites.apply(nodes, resources));
+        List<ParameterRewritePlan> parameterPlans = new ArrayList<>();
+        for (ParameterRewriteBinding binding : parameterRewrites) {
+            ParameterRewritePlan plan = ParameterRewritePlan.analyze(binding, nodes, diagnostics);
+            if (plan != null) parameterPlans.add(plan);
+        }
+        TypedOverwriteException.throwIfErrors(diagnostics);
+        for (ParameterRewritePlan plan : parameterPlans) {
+            plan.apply(nodes, diagnostics);
+            overwrites.add(plan.binding().original().owner());
+        }
+        TypedOverwriteException.throwIfErrors(diagnostics);
         ClassHierarchy hierarchy = new ClassHierarchy(nodes, resources);
         java.util.function.BiConsumer<MethodKey, MethodKey> finalConflict = (child, ancestor) -> {
             Diagnostic conflict = problem("FINAL_OVERRIDE_CONFLICT", child, -1, "Overrides final method " + ancestor);
@@ -253,7 +281,8 @@ public final class PreparedOverwrites {
         TypedOverwriteException.throwIfErrors(diagnostics);
         validateLocalCapacity(nodes, representationPlans, calls, returns, diagnostics);
         TypedOverwriteException.throwIfErrors(diagnostics);
-        return new TransformationPlan(snapshot, migrations, calls, returns, representationPlans, methodOverwrites, overwrites, resources);
+        return new TransformationPlan(snapshot, migrations, calls, returns, representationPlans,
+                parameterPlans, methodOverwrites, overwrites, resources);
     }
 
     private static void validateLocalCapacity(Map<String, ClassNode> classes, List<RepresentationPlan> plans,

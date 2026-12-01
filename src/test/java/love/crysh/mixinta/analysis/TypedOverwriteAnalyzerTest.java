@@ -16,6 +16,7 @@ import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.LdcInsnNode;
+import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 
 import java.util.Arrays;
@@ -181,6 +182,132 @@ class TypedOverwriteAnalyzerTest {
         assertEquals(25, invoke(result, "sample.Subject", "run"));
         assertArrayEquals(plan.apply().get("sample/Subject"), result.get("sample/Subject"));
         assertNotNull(ClassFiles.findMethod(ClassFiles.read(afterMixins.get("sample/Subject")), "div", "(II)I"));
+    }
+
+    @Test
+    void rewritesOneStaticConsumerInsideTheOriginalMethodBody() throws Exception {
+        var fixture = BytecodeFixtures.fixture(
+                "private static Value load(long packed) { before(); return LegacyStorage.load(packed); } "
+                        + "private static void before() {}",
+                """
+                @love.crysh.mixinta.anno.TypedRewriteParameter(method = "load(J)Lsample/Value;", remap = false)
+                private static Value load(BlockPos position) { return null; }
+
+                @love.crysh.mixinta.anno.TypeRule(value = love.crysh.mixinta.anno.TypeRule.Kind.ALGORITHM,
+                        method = "sample/LegacyStorage.load(J)Lsample/Value;")
+                private static Value loadPosition(BlockPos position) {
+                    return new Value(position.value() + 100);
+                }
+                """ + "",
+                Map.of(
+                        "sample.BlockPos", "package sample; public record BlockPos(long value) {}",
+                        "sample.Value", "package sample; public record Value(long value) {}",
+                        "sample.LegacyStorage", "package sample; public final class LegacyStorage { public static Value load(long value) { return new Value(value); } }"));
+        var preparation = fixture.prepare();
+        var plan = preparation.analyze(BytecodeFixtures.mergeForCoreTest(fixture, preparation));
+        var output = plan.apply();
+        BytecodeFixtures.verify(output);
+        var loader = BytecodeFixtures.loader(output);
+        Class<?> subject = loader.loadClass("sample.Subject");
+        var method = subject.getDeclaredMethod("load", loader.loadClass("sample.BlockPos"));
+        method.setAccessible(true);
+        Object result = method.invoke(null, loader.loadClass("sample.BlockPos").getConstructor(long.class).newInstance(7L));
+        assertEquals(107L, result.getClass().getMethod("value").invoke(result));
+        ClassNode transformed = ClassFiles.read(output.get("sample/Subject"));
+        MethodNode migrated = ClassFiles.findMethod(transformed, "load", "(Lsample/BlockPos;)Lsample/Value;");
+        assertNotNull(migrated);
+        assertNull(ClassFiles.findMethod(transformed, "load", "(J)Lsample/Value;"));
+        assertTrue(Arrays.stream(migrated.instructions.toArray()).filter(MethodInsnNode.class::isInstance)
+                .map(MethodInsnNode.class::cast)
+                .anyMatch(call -> call.name.equals("loadPosition") && call.desc.equals("(Lsample/BlockPos;)Lsample/Value;")));
+    }
+
+    @Test
+    void algorithmRulesRejectTheTypedOverwriteBindingAttribute() {
+        var fixture = BytecodeFixtures.fixture(
+                "private static Value load(long packed) { return LegacyStorage.load(packed); }",
+                """
+                @love.crysh.mixinta.anno.TypedRewriteParameter(method = "load(J)Lsample/Value;", remap = false)
+                private static Value load(BlockPos position) { return null; }
+
+                @love.crysh.mixinta.anno.TypeRule(value = love.crysh.mixinta.anno.TypeRule.Kind.ALGORITHM,
+                        method = "sample/LegacyStorage.load(J)Lsample/Value;",
+                        overwrite = "sample.SubjectMixin.load(Lsample/BlockPos;)Lsample/Value;")
+                private static Value loadPosition(BlockPos position) { return null; }
+                """,
+                Map.of(
+                        "sample.BlockPos", "package sample; public record BlockPos(long value) {}",
+                        "sample.Value", "package sample; public record Value(long value) {}",
+                        "sample.LegacyStorage", "package sample; public final class LegacyStorage { public static Value load(long value) { return new Value(value); } }"));
+
+        var failure = assertThrows(TypedOverwriteException.class, fixture::prepare);
+        assertTrue(failure.diagnostics().stream().anyMatch(diagnostic ->
+                diagnostic.code().equals("INVALID_ALGORITHM_RULE_BINDING")
+                        && diagnostic.message().contains("migration, not overwrite")));
+    }
+
+    @Test
+    void rewritesControlFlowMergeWhenEveryIncomingValueIsMigrated() throws Exception {
+        var fixture = BytecodeFixtures.fixture(
+                "private static Value combine(long first, long second, boolean chooseFirst) { long selected; "
+                        + "if (chooseFirst) selected = first; else selected = second; "
+                        + "return LegacyStorage.combine(selected, first); }",
+                """
+                @love.crysh.mixinta.anno.TypedRewriteParameter(method = "combine(JJZ)Lsample/Value;", remap = false)
+                private static Value combine(BlockPos first, BlockPos second, boolean chooseFirst) { return null; }
+
+                @love.crysh.mixinta.anno.TypeRule(value = love.crysh.mixinta.anno.TypeRule.Kind.ALGORITHM,
+                        method = "sample/LegacyStorage.combine(JJ)Lsample/Value;")
+                private static Value combinePositions(BlockPos first, BlockPos second) {
+                    return new Value(first.value() + second.value());
+                }
+                """,
+                Map.of(
+                        "sample.BlockPos", "package sample; public record BlockPos(long value) {}",
+                        "sample.Value", "package sample; public record Value(long value) {}",
+                        "sample.LegacyStorage", "package sample; public final class LegacyStorage { public static Value combine(long first, long second) { return new Value(first + second); } }"));
+        var preparation = fixture.prepare();
+        var output = preparation.analyze(BytecodeFixtures.mergeForCoreTest(fixture, preparation)).apply();
+        BytecodeFixtures.verify(output);
+        var loader = BytecodeFixtures.loader(output);
+        Class<?> subject = loader.loadClass("sample.Subject");
+        var method = subject.getDeclaredMethod("combine", loader.loadClass("sample.BlockPos"),
+                loader.loadClass("sample.BlockPos"), boolean.class);
+        method.setAccessible(true);
+        Object result = method.invoke(null,
+                loader.loadClass("sample.BlockPos").getConstructor(long.class).newInstance(7L),
+                loader.loadClass("sample.BlockPos").getConstructor(long.class).newInstance(9L), true);
+        assertEquals(14L, result.getClass().getMethod("value").invoke(result));
+    }
+
+    @Test
+    void rejectsControlFlowMergeWithOrdinaryLongSource() {
+        var fixture = BytecodeFixtures.fixture(
+                "private static Value combine(long position, long ordinary, boolean choosePosition) { long selected; "
+                        + "if (choosePosition) selected = position; else selected = ordinary; "
+                        + "return LegacyStorage.combine(selected, position); }",
+                """
+                @love.crysh.mixinta.anno.TypedRewriteParameter(method = "combine(JJZ)Lsample/Value;", remap = false)
+                private static Value combine(BlockPos position, long ordinary, boolean choosePosition) { return null; }
+
+                @love.crysh.mixinta.anno.TypeRule(value = love.crysh.mixinta.anno.TypeRule.Kind.ALGORITHM,
+                        method = "sample/LegacyStorage.combine(JJ)Lsample/Value;")
+                private static Value combinePosition(BlockPos first, BlockPos second) {
+                    return new Value(first.value() + second.value());
+                }
+                """,
+                Map.of(
+                        "sample.BlockPos", "package sample; public record BlockPos(long value) {}",
+                        "sample.Value", "package sample; public record Value(long value) {}",
+                        "sample.LegacyStorage", "package sample; public final class LegacyStorage { public static Value combine(long first, long second) { return new Value(first + second); } }"));
+        var preparation = fixture.prepare();
+        assertEquals(1, preparation.parameterRewrites().size());
+        assertEquals(1, preparation.parameterRewrites().getFirst().rules().size());
+        var failure = assertThrows(TypedOverwriteException.class,
+                () -> preparation.analyze(BytecodeFixtures.mergeForCoreTest(fixture, preparation)).apply());
+        assertTrue(failure.diagnostics().stream().anyMatch(diagnostic ->
+                diagnostic.code().equals("INVALID_ALGORITHM_HELPER_DESCRIPTOR")
+                        || diagnostic.code().equals("INVALID_ALGORITHM_ARGUMENT_MAPPING")));
     }
 
     @Test
