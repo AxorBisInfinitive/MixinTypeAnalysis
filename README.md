@@ -1,41 +1,36 @@
 # Mixin Type Analysis
 
-Mixin Type Analysis（MixinTA）是一个 Fabric 模组，在 Mixin 应用后分析并改写 class 字节码。
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+![Java 25](https://img.shields.io/badge/Java-25-orange?logo=openjdk&logoColor=white)
+![Maven](https://img.shields.io/badge/Maven-C71A36?logo=apachemaven&logoColor=white)
 
-| Key           | Value                                           |
+Mixin Type Analysis（MixinTA）是一个 Fabric 模组，在 Mixin 应用后分析并改写 JVM 字节码，将方法签名中的类型迁移传播到相关调用点、局部值和容器元素。
+
+| 项目          | 信息                                            |
 | ------------- | ----------------------------------------------- |
 | Mod ID        | `mixinta`                                       |
 | Maven 坐标    | `love.crysh:mixin-type-analysis:0.1.0-Snapshot` |
-| Java          | JDK 25                                          |
-| Fabric Loader | 0.20.1                                          |
+| Fabric Loader | 0.20.1+                                         |
 | Mixin         | 0.8.7                                           |
-| 许可证        | MIT                                             |
 
-## 适用场景
+## 工作方式
 
-MixinTA 面向需要对现有方法实现和调用方进行一致表示迁移的模组开发。它读取普通 Mixin 配置中的声明，在 Mixin 应用后构建固定输入，分析方法数据流、已知调用关系和容器元素，再生成并验证完整转换计划。
+MixinTA 从模组登记的普通 Mixin 配置中发现迁移声明。类加载时，Fabric 前置处理和 Mixin 转换先完成，随后 MixinTA 在 class 定义前接收 Mixin 输出并分析。
 
-当前支持以下主要用法。
+MixinTA 根据目标方法和替换实现的签名差异推导迁移，并结合可达数据流、调用关系、容器元素传播及派发条件确定改写。它会为整批输入生成转换计划，完成输出验证后统一发布结果。分析约束无法满足时，MixinTA 汇总诊断并终止启动流程。
 
-- 数值 primitive 参数类型迁移，例如让 `@TypedOverwrite` 实现使用 `double` 替换目标方法的 `int` 参数，并转换已知调用点。
-- 数值 primitive 返回类型迁移，例如让替换实现返回 `long` 而目标方法返回 `int`，已分析的局部值和标准装箱可继续使用新类型，其余调用点转换回原返回类型。
-- 引用表示迁移，例如将 `long` 参数或返回值转换为 `BlockPos`，并将变化传播到局部变量、容器元素和已知调用点。
-- 与原描述符一致的 `@TypedOverwrite` 也由 MixinTA 分析和发布。
+当前实现覆盖部分 primitive 参数与返回值变化、`long` 与引用类型之间的表示迁移，以及若干容器元素传播路径。具体能力取决于迁移涉及的调用点、来源规则和容器行为。
 
-遇到未知来源、缺少规则、冲突或无法证明安全的用法时，MixinTA 汇总诊断并拒绝发布部分结果。
+MixinTA 注解的完整用法与属性说明见 [anno.md](docs/anno.md)。
 
-## 引用表示示例
+## 示例：将 packed long 迁移为 BlockPos
 
-向量相加示例将 `add(long, long)` 的两个参数和返回值都迁移为 `BlockPos(int x, int y, int z)`，输入经 `Map` 读取，结果写入 `List` 后再格式化输出。
+示例将 `add(long, long)` 的两个参数及返回值迁移为 `BlockPos`，并将 `format(long)` 的参数迁移为 `BlockPos`。业务代码从 `Map` 读取输入、将结果写入 `List`，最后格式化输出。`BlockPos.asLong()` 将坐标编码进一个 `long`，因此 packed 表示会受到位宽限制，直接用三维坐标运算则保留坐标分量。
 
-### 原始 Main
-
-`BlockPos.asLong()` 将 X、Z 各编码为 26 位，将 Y 编码为 12 位。原始 `add` 解码两个输入，逐坐标相加，再编码返回。
+### 原始业务代码
 
 ```java
-
 public final class Main {
-
     public static void main(String[] args) {
         Map<String, Long> inputs = new HashMap<>();
         inputs.put("a", new BlockPos(33554431, 2047, -33554432).asLong());
@@ -44,10 +39,8 @@ public final class Main {
         inputs.put("d", new BlockPos(114514, -5201314, 1119).asLong());
 
         List<Long> results = new ArrayList<>();
-        long first = add(inputs.get("a"), inputs.get("b"));
-        long second = add(inputs.get("c"), inputs.get("d"));
-        results.add(first);
-        results.add(second);
+        results.add(add(inputs.get("a"), inputs.get("b")));
+        results.add(add(inputs.get("c"), inputs.get("d")));
         LOGGER.info("Results: {}, {}", format(results.get(0)), format(results.get(1)));
     }
 
@@ -66,21 +59,17 @@ public final class Main {
 }
 ```
 
-### MainMixin 声明
-
-参数、返回值和容器元素迁移从原方法与 `@TypedOverwrite` 实现的方法签名差异推导。`add` 的两个 `long` 参数及 `long` 返回值迁移为 `BlockPos`，`format` 的参数迁移为 `BlockPos`。规则通过 `TypeRule.overwrite` 绑定到对应的覆写方法。
+### MixinTA 替换实现
 
 ```java
 @Mixin(value = Main.class, remap = false)
 public class MainMixin {
-
     @TypedOverwrite(method = "add(JJ)J")
     private static BlockPos add(BlockPos a, BlockPos b) {
         return new BlockPos(
                 a.x() + b.x(),
                 a.y() + b.y(),
-                a.z() + b.z()
-        );
+                a.z() + b.z());
     }
 
     @TypedOverwrite(method = "format(J)Ljava/lang/String;")
@@ -105,11 +94,11 @@ public class MainMixin {
 }
 ```
 
-`SOURCE` 规则将原来的 `asLong()` 调用替换为 `keep(BlockPos)`，保留输入对象。`READ` 规则将容器读取后的 `Long.longValue()` 替换为 `read(BlockPos)`，保留原拆箱操作对 null 的检查。返回迁移继续把 `add` 的结果传播到局部变量和 `List` 元素。
+MixinTA 将调用点和容器元素迁移到 `BlockPos` 表示，并保留必要的空值检查。上例仅展示声明形态，注解属性、规则绑定及容器契约的解释统一见 [`docs/anno.md`](docs/anno.md)。
 
 ### 转换后的等价源码
 
-`Map` 的 value 和 `List` 的元素类型随传播更新。
+迁移后，`Map` 的 value 类型、`List` 的元素类型以及 `add` 的参数和返回类型都变为 `BlockPos`。`READ` 规则对应的容器读取仍保留原拆箱操作的空值检查。
 
 ```java
 public static void main(String[] args) {
@@ -138,72 +127,77 @@ private static String format(BlockPos value) {
 }
 ```
 
-三组数据的实际运行结果如下。
+### 结果对比
 
-| 输入                                                         | 普通 Exp                       | MixinTA 注入后                   |
+| 输入                                                         | packed long 运算结果           | `BlockPos` 分量运算结果          |
 | ------------------------------------------------------------ | ------------------------------ | -------------------------------- |
 | `(33554431, 2047, -33554432) + (1, 1, -1)`                   | `(-33554432, -2048, 33554431)` | `(33554432, 2048, -33554433)`    |
 | `(553434453, 12550821, 25101648) + (114514, -5201314, 1119)` | `(16678055, 1283, 25102767)`   | `(553548967, 7349507, 25102767)` |
 
-## 声明注解
-
-注解位于 `love.crysh.mixinta.anno` 包。
-
-| 注解              | 作用                                       |
-| ----------------- | ------------------------------------------ |
-| `@TypedOverwrite` | 指定原方法名和 JVM 描述符，以及替换实现    |
-| `@TypeRule`       | 声明 `SOURCE`、`READ` 或 `ENCODE` 规则     |
-| `@ContainerRule`  | 描述自定义容器的分配、读写、清空或视图行为 |
-
-`@TypedOverwrite.method` 使用原方法名和完整 JVM 描述符，例如 `add(JJ)J`。参数位置按 JVM 描述符顺序由签名差异推导，规则无需重复声明参数索引或迁移类别。`@TypeRule.overwrite` 使用实现方法的类名、方法名和完整 JVM 描述符，例如 `example.mixin.SubjectMixin.add(Lexample/BlockPos;Lexample/BlockPos;)Lexample/BlockPos;`。规则与覆写位于同一个 Mixin，且能够唯一推导绑定时可以省略 `overwrite`。跨类规则需显式填写绑定。一个辅助方法可以重复标注多个 `@TypeRule`，分别绑定到多个覆写。
-
-普通引用参数和返回值迁移目前支持 `long -> object`。返回容器元素迁移根据泛型签名差异推导。参数数量及其他类型变化需符合当前支持范围。容器规则是对容器实际行为的契约，规则结构会被检查，行为正确性由规则作者负责。
-
 ## Fabric 接入
 
-将 MixinTA 作为 Fabric 模组提供给 Loader，并在模组元数据中声明依赖。通过普通 `mixins` 字段登记 Mixin 配置，无需额外指定 MixinTA 专属目标列表或 Mixin 列表：
+将 MixinTA 作为 Fabric 模组依赖，并在模组元数据中登记普通 Mixin 配置：
 
 ```json
 {
-  "depends": { "mixinta": "*" },
-  "mixins": ["exp-fabric-testmod.mixins.json"]
+  "depends": {
+    "mixinta": "*"
+  },
+  "mixins": ["example.mixins.json"]
 }
 ```
 
-Mixin 配置沿用标准格式：
+Mixin 配置使用标准格式：
 
 ```json
 {
   "required": true,
-  "package": "love.crysh.exp.fabric.testmod.mixin",
+  "package": "example.mixin",
   "compatibilityLevel": "JAVA_25",
   "mixins": ["MainMixin"]
 }
 ```
 
-## 调试与诊断
+普通 Mixin 配置决定声明发现范围。`@TypedOverwrite`、`@TypeRule` 和 `@ContainerRule` 随对应 Mixin 一起发现和处理。
 
-分析失败时抛出 `TypedOverwriteException`，按声明和约束汇总错误。
+## 诊断与字节码导出
 
-设置 `-Dmixinta.diagnostics=verbose` 参数可请求更详细的传播证据。
+分析失败时，MixinTA 汇总未解决约束并以 `TypedOverwriteException` 报告。
 
-设置 `-Dmixinta.debug.export=true` 可导出 MixinTA 处理后的 class 到进程工作目录下的 `.mixinta.out/class/`。
+```text
+-Dmixinta.diagnostics=verbose
+```
 
-## 构建与验证
+该参数启用更详细的传播证据。需要检查转换后的 class 时，可启用导出：
 
-使用 JDK 25 和 Maven。根工程核心测试：
+```text
+-Dmixinta.debug.export=true
+```
+
+class 文件写入启动进程工作目录下的 `.mixinta.out/class/`，可使用 `javap -c -p` 检查。
+
+## 构建与测试
+
+使用 JDK 25 和 Maven。核心测试在仓库根目录运行：
 
 ```powershell
 mvn test
 ```
 
-构建依赖并启动示例的步骤见三个子工程 README。
+Fabric 集成测试在独立 JVM 中验证 Loader、Mixin、Agent、JiJ 和类加载生命周期。按需在 testmod 工程运行定向测试：
 
-## 工程布局
+```powershell
+mvn -f exp-fabric-testmod/pom.xml "-Dit.test=TypedOverwriteIT#methodName" verify
+```
 
-| 路径                  | 职责                               |
-| --------------------- | ---------------------------------- |
-| `src/`                | MixinTA 模组                       |
-| `exp/`                | 正常业务样例                       |
-| `exp-fabric/`         | 启动 Exp 的 Fabric Loader 桥接工程 |
-| `exp-fabric-testmod/` | MixinTA 测试模组与 Fabric 集成测试 |
+构建顺序、测试选择和手动启动说明见各工程 README。
+
+## 工程结构
+
+| 路径                  | 职责                       |
+| --------------------- | -------------------------- |
+| `src/`                | MixinTA 模组实现与核心测试 |
+| `exp/`                | 独立 Java 验证应用         |
+| `exp-fabric/`         | Fabric Loader 验证启动器   |
+| `exp-fabric-testmod/` | 验证模组与 Fabric 集成测试 |
+| `docs/anno.md`        | MixinTA 注解使用参考       |
