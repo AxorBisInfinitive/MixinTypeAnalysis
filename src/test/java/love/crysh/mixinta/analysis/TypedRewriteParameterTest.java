@@ -245,18 +245,24 @@ class TypedRewriteParameterTest {
     void keepsImplicitRulesLocalToTheirOwnMigrationMixin() throws Exception {
         var first = BytecodeFixtures.fixture(
                 "private static long add(long a, long b, int count) { return Legacy.add(a, b); }",
-                DECLARATION + ALGORITHM, TYPES);
+                DECLARATION + ALGORITHM.replace("a.value()+b.value()", "a.value()+b.value()+100"), TYPES);
+        assertEquals(107L, invoke(first.transform(), "add", 7, 0, 0));
         Map<String, String> sources = Map.of(
-                "sample.Second", "package sample; public final class Second { private static long copy(long a) { return a; } }",
+                "sample.Second", """
+                        package sample;
+                        public final class Second {
+                            private static long add(long a, long b, int count) { return Legacy.add(a, b); }
+                        }
+                        """,
                 "sample.SecondMixin", """
                         package sample;
                         @org.spongepowered.asm.mixin.Mixin(value=Second.class, remap=false)
                         public class SecondMixin {
-                            @love.crysh.mixinta.anno.TypedRewriteParameter(method="copy(J)J", remap=false)
-                            private static Pos copy(Pos a) { return null; }
+                            @love.crysh.mixinta.anno.TypedRewriteParameter(method="add(JJI)J", remap=false)
+                            private static Pos add(Pos a, Pos b, int count) { return null; }
                             @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.ALGORITHM,
                                     method="sample.Legacy.add(JJ)J")
-                            private static Pos sum(Pos a, Pos b) { return a; }
+                            private static Pos sum(Pos a, Pos b) { return new Pos(a.value() + b.value() + 200); }
                         }
                         """,
                 "sample.Pos", TYPES.get("sample.Pos"),
@@ -266,9 +272,24 @@ class TypedRewriteParameterTest {
         originals.putAll(second.originals());
         Map<String, byte[]> mixins = new LinkedHashMap<>(first.mixins());
         mixins.putAll(second.mixins());
-        var output = new BytecodeFixtures.Fixture(originals, mixins).transform();
-        BytecodeFixtures.verify(output);
-        assertEquals(16L, invoke(output, "add", 7, 9, 0));
+        for (boolean reversed : List.of(false, true)) {
+            Map<String, byte[]> orderedMixins = new LinkedHashMap<>();
+            var entries = new ArrayList<>(mixins.entrySet());
+            if (reversed) java.util.Collections.reverse(entries);
+            entries.forEach(entry -> orderedMixins.put(entry.getKey(), entry.getValue()));
+            var output = new BytecodeFixtures.Fixture(originals, orderedMixins).transform();
+            BytecodeFixtures.verify(output);
+            var loader = BytecodeFixtures.loader(output);
+            Class<?> pos = loader.loadClass("sample.Pos");
+            for (String name : List.of("sample.Subject", "sample.Second")) {
+                var method = loader.loadClass(name).getDeclaredMethod("add", pos, pos, int.class);
+                method.setAccessible(true);
+                Object result = method.invoke(null, pos.getConstructor(long.class).newInstance(7L),
+                        pos.getConstructor(long.class).newInstance(0L), 0);
+                assertEquals(name.equals("sample.Subject") ? 107L : 207L,
+                        result.getClass().getMethod("value").invoke(result), name + " reversed=" + reversed);
+            }
+        }
     }
 
     @Test
