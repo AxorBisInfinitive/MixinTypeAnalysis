@@ -34,6 +34,78 @@ public final class RepresentationRuleReader {
         return owner.methods.stream().anyMatch(method -> !ruleAnnotations(method).isEmpty());
     }
 
+    /** 在方法投影前核对显式规则绑定，确保错误声明不会被类型筛选静默丢弃。 */
+    public static void validateBindings(Map<String, ClassNode> mixins, List<Diagnostic> diagnostics) {
+        Map<String, Boolean> declarations = new java.util.HashMap<>();
+        for (ClassNode owner : mixins.values()) {
+            for (MethodNode method : owner.methods) {
+                if (ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_OVERWRITE) != null) {
+                    declarations.put(declarationKey(owner.name, method), false);
+                }
+                if (ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_REWRITE_PARAMETER) != null) {
+                    declarations.put(declarationKey(owner.name, method), true);
+                }
+            }
+        }
+        for (ClassNode owner : mixins.values()) {
+            for (MethodNode method : owner.methods) {
+                for (AnnotationNode rule : ruleAnnotations(method)) {
+                    boolean algorithm = "ALGORITHM".equals(enumValue(rule, "value", ""));
+                    String overwrite = (String) ClassFiles.value(rule, "overwrite", "");
+                    String migration = (String) ClassFiles.value(rule, "migration", "");
+                    String key = migration.isEmpty() ? overwrite : migration;
+                    if (key.isEmpty()) {
+                        if (algorithm && AlgorithmRuleReader.implicitBinding(owner, method) == null) {
+                            diagnostics.add(new Diagnostic("ALGORITHM_RULE_BINDING_REQUIRED",
+                                    new MethodKey(owner.name, method.name, method.desc), -1, -1,
+                                    "Unbound ALGORITHM rule requires one compatible local TypedRewriteParameter declaration"));
+                        }
+                        continue;
+                    }
+                    boolean valid = overwrite.isEmpty() || migration.isEmpty();
+                    valid &= !algorithm || overwrite.isEmpty();
+                    try {
+                        MethodKey parsed = symbol(key);
+                        key = parsed.owner().replace('/', '.') + "." + parsed.name() + parsed.descriptor();
+                        valid &= java.util.Objects.equals(declarations.get(key), !migration.isEmpty());
+                    } catch (RuntimeException invalid) {
+                        valid = false;
+                    }
+                    if (!valid) diagnostics.add(new Diagnostic("INVALID_RULE_BINDING",
+                            new MethodKey(owner.name, method.name, method.desc), -1, -1,
+                            "Rule binding must select an existing declaration of the matching kind: " + key));
+                }
+            }
+        }
+    }
+
+    /** 包含中间算法表示所需规则，规则集合仍按同一声明及最终目标绑定筛选。 */
+    public static List<RepresentationRule> readRewriteRules(ParameterRewriteBinding binding, MethodNode implementation,
+            Map<String, ClassNode> mixins, ClassHierarchy hierarchy, Map<String, List<String>> effectiveTargets,
+            List<Diagnostic> diagnostics) {
+        Set<Type> types = new java.util.LinkedHashSet<>();
+        for (ClassNode owner : mixins.values()) {
+            for (MethodNode method : owner.methods) {
+                if (ruleAnnotations(method).isEmpty()) continue;
+                types.add(Type.getReturnType(method.desc));
+                types.addAll(java.util.Arrays.asList(Type.getArgumentTypes(method.desc)));
+            }
+        }
+        Set<RepresentationRule> rules = new java.util.LinkedHashSet<>();
+        for (Type type : types) {
+            if (type.getSort() != Type.OBJECT) continue;
+            try {
+                rules.addAll(selectLocalRules(binding.declaration().owner(), implementation, binding.original(),
+                        declarationKey(binding.declaration().owner(), implementation), type, mixins, hierarchy,
+                        effectiveTargets, diagnostics, new java.util.HashMap<>()).rules());
+            } catch (RuntimeException invalid) {
+                diagnostics.add(new Diagnostic("INVALID_REPRESENTATION_RULE", binding.original(), -1, -1,
+                        invalid.getMessage()));
+            }
+        }
+        return List.copyOf(rules);
+    }
+
     /** 规则合并到目标前保存声明位置生成的 id，使独立规则 Mixin 可以自动发现。 */
     public static void assignRuleIds(ClassNode owner) {
         for (MethodNode method : owner.methods) {
@@ -179,7 +251,7 @@ public final class RepresentationRuleReader {
         return result;
     }
 
-    private static boolean ruleTargets(ClassNode ruleClass, String owner, String target,
+    static boolean ruleTargets(ClassNode ruleClass, String owner, String target,
             Map<String, List<String>> effectiveTargets) {
         if (effectiveTargets != null) return effectiveTargets.getOrDefault(owner, List.of()).equals(List.of(target));
         AnnotationNode mixin = ClassFiles.annotation(ruleClass.invisibleAnnotations, MixinAnnotations.MIXIN);
@@ -207,7 +279,8 @@ public final class RepresentationRuleReader {
                     && hasUniqueLocalBinding(ruleClass, implementation, target, representation);
             String mergedOwner = target.owner();
             List<RepresentationRule> matches = readRules(ruleClass, ruleClass.name, mergedOwner,
-                    representation, hierarchy, declarationKey, local);
+                    representation, hierarchy, declarationKey, local,
+                    ClassFiles.annotation(implementation.visibleAnnotations, MixinAnnotations.TYPED_REWRITE_PARAMETER) != null);
             if (!matches.isEmpty()) {
                 if (!ruleTargets(ruleClass, ruleClass.name, target.owner(), effectiveTargets)) {
                     diagnostics.add(new Diagnostic("TYPED_OVERWRITE_RULE_TARGET_MISMATCH", target, -1, -1,
@@ -228,6 +301,16 @@ public final class RepresentationRuleReader {
     private static boolean hasUniqueLocalBinding(ClassNode mixin, MethodNode implementation, MethodKey target,
             Type representation) {
         String current = declarationKey(mixin.name, implementation);
+        if (ClassFiles.annotation(implementation.visibleAnnotations, MixinAnnotations.TYPED_REWRITE_PARAMETER) != null) {
+            List<MethodNode> declarations = mixin.methods.stream().filter(method ->
+                    ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_REWRITE_PARAMETER) != null).toList();
+            if (declarations.size() != 1) {
+                declarations = declarations.stream().filter(method ->
+                        java.util.Arrays.asList(Type.getArgumentTypes(method.desc)).contains(representation)
+                                || Type.getReturnType(method.desc).equals(representation)).toList();
+            }
+            return declarations.size() == 1 && declarationKey(mixin.name, declarations.getFirst()).equals(current);
+        }
         List<String> candidates = new ArrayList<>();
         for (MethodNode method : mixin.methods) {
             AnnotationNode annotation = ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_OVERWRITE);
@@ -273,7 +356,7 @@ public final class RepresentationRuleReader {
 
     private static List<RepresentationRule> readRules(ClassNode ruleClass, String owner, String mergedOwner,
             Type representation, ClassHierarchy hierarchy, String bindingKey,
-            boolean allowUnbound) {
+            boolean allowUnbound, boolean rewrite) {
         List<RepresentationRule> rules = new ArrayList<>();
         Set<String> ids = new HashSet<>();
         assignRuleIds(ruleClass);
@@ -283,8 +366,14 @@ public final class RepresentationRuleReader {
             for (AnnotationNode rule : helperRules) {
                 if ("ALGORITHM".equals(enumValue(rule, "value", ""))) continue;
                 if (bindingKey != null) {
-                    String declaredBinding = (String) ClassFiles.value(rule, "overwrite", "");
-                    if (declaredBinding.isEmpty() ? !allowUnbound : !declaredBinding.equals(bindingKey)) continue;
+                    String declaredBinding = (String) ClassFiles.value(rule, rewrite ? "migration" : "overwrite", "");
+                    if (declaredBinding.isEmpty()) {
+                        if (!allowUnbound || !((String) ClassFiles.value(rule, rewrite ? "overwrite" : "migration", "")).isEmpty()) continue;
+                    } else {
+                        MethodKey parsed = symbol(declaredBinding);
+                        String normalized = parsed.owner().replace('/', '.') + "." + parsed.name() + parsed.descriptor();
+                        if (!normalized.equals(bindingKey)) continue;
+                    }
                 }
                 if (!helperCompatible(helper, rule, representation)) continue;
                 MethodKey key = new MethodKey(owner, helper.name, helper.desc);

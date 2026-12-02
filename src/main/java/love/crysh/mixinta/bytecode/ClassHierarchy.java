@@ -207,7 +207,8 @@ public final class ClassHierarchy {
         };
     }
 
-    String commonSuperType(String first, String second) {
+    /** 使用与输出栈帧相同的规则计算引用合流类型，输入为 JVM 内部名称。 */
+    public String commonSuperType(String first, String second) {
         if (isAssignable(first, second)) {
             return first;
         }

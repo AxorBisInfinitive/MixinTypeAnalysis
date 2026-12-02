@@ -19,7 +19,7 @@ import java.lang.annotation.Target;
 public @interface TypeRule {
     Kind value();
 
-    /** ALGORITHM 规则指向 TypedRewriteParameter 声明，格式为类名.方法名加完整 JVM 描述符。 */
+    /** 指向 TypedRewriteParameter 声明，格式为类名.方法名加完整 JVM 描述符。 */
     String migration() default "";
 
     /** SOURCE、READ、ENCODE 规则指向所属 TypedOverwrite 实现方法，格式为类名.方法名加完整 JVM 描述符。 */

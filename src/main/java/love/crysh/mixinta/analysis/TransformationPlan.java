@@ -4,6 +4,7 @@ import love.crysh.mixinta.analysis.declaration.Migration;
 import love.crysh.mixinta.analysis.plan.CallSite;
 import love.crysh.mixinta.analysis.plan.MethodOverwritePlan;
 import love.crysh.mixinta.analysis.plan.ParameterRewritePlan;
+import love.crysh.mixinta.analysis.plan.MethodBodyProjection;
 import love.crysh.mixinta.analysis.plan.RepresentationPlan;
 import love.crysh.mixinta.analysis.plan.RepresentationPlanApplier;
 import love.crysh.mixinta.analysis.plan.ReturnSite;
@@ -53,6 +54,7 @@ public final class TransformationPlan {
     private final List<ReturnSite> returns;
     private final List<RepresentationPlan> representationPlans;
     private final List<ParameterRewritePlan> parameterRewritePlans;
+    private final Map<MethodKey, MethodBodyProjection> methodProjections;
     private final ClassByteSource resources;
     private final Set<String> overwriteClasses;
     private final Set<MethodKey> temporaryMethods;
@@ -61,6 +63,7 @@ public final class TransformationPlan {
     TransformationPlan(Map<String, byte[]> classes, List<Migration> migrations, List<CallSite> calls,
             List<ReturnSite> returns,
             List<RepresentationPlan> representationPlans, List<ParameterRewritePlan> parameterRewritePlans,
+            Map<MethodKey, MethodBodyProjection> methodProjections,
             MethodOverwritePlan methodOverwrites, Set<String> overwriteClasses,
             ClassByteSource resources) {
         this.classes = ClassFiles.snapshot(classes);
@@ -69,6 +72,7 @@ public final class TransformationPlan {
         this.returns = List.copyOf(returns);
         this.representationPlans = List.copyOf(representationPlans);
         this.parameterRewritePlans = List.copyOf(parameterRewritePlans);
+        this.methodProjections = Map.copyOf(methodProjections);
         this.resources = resources;
         this.overwriteClasses = Set.copyOf(overwriteClasses);
         this.temporaryMethods = methodOverwrites.temporaryMethods();
@@ -116,7 +120,13 @@ public final class TransformationPlan {
         Map<String, ClassNode> nodes = AnalysisClassReader.readAll(classes, diagnostics);
         TypedOverwriteException.throwIfErrors(diagnostics);
         methodOverwrites.apply(nodes, resources);
-        for (ParameterRewritePlan plan : parameterRewritePlans) plan.apply(nodes, diagnostics);
+        for (ParameterRewritePlan plan : parameterRewritePlans) {
+            MethodBodyProjection projection = plan.apply(nodes, diagnostics);
+            if (projection != null && !projection.equals(methodProjections.get(projection.implementation()))) {
+                diagnostics.add(new Diagnostic("PARAMETER_REWRITE_PROJECTION_CHANGED", plan.binding().original(), -1, -1,
+                        "Method projection differs from the analyzed instruction mapping"));
+            }
+        }
         TypedOverwriteException.throwIfErrors(diagnostics);
         Map<MethodKey, AbstractInsnNode[]> originalInstructions = new HashMap<>();
         Map<MethodKey, Integer> temporaryBases = new HashMap<>();
@@ -184,7 +194,8 @@ public final class TransformationPlan {
             }
         }
         ClassHierarchy hierarchy = new ClassHierarchy(nodes, resources);
-        Set<MethodKey> targets = methodOverwrites.replacementMethods();
+        Set<MethodKey> targets = new HashSet<>(methodOverwrites.replacementMethods());
+        parameterRewritePlans.forEach(plan -> targets.add(plan.binding().implementation()));
         for (var entry : invocationBindings.entrySet()) {
             MethodInsnNode call = entry.getKey();
             InvocationBinding binding = entry.getValue();

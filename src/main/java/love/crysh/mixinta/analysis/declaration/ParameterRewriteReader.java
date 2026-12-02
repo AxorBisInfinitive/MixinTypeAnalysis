@@ -90,20 +90,22 @@ public final class ParameterRewriteReader {
                             oldParameters[parameter] + " -> " + newParameters[parameter]));
                 }
             }
-            if (!changed) diagnostics.add(problem("EMPTY_PARAMETER_REWRITE", source, original.desc));
-            if (!Type.getReturnType(original.desc).equals(Type.getReturnType(declaration.desc))) {
-                diagnostics.add(problem("RETURN_TYPE_NOT_IMPLEMENTED", source,
-                        Type.getReturnType(original.desc) + " -> " + Type.getReturnType(declaration.desc)));
+            Type oldReturn = Type.getReturnType(original.desc);
+            Type newReturn = Type.getReturnType(declaration.desc);
+            boolean returnChanged = !oldReturn.equals(newReturn);
+            if (returnChanged && (!oldReturn.equals(Type.LONG_TYPE) || newReturn.getSort() != Type.OBJECT)) {
+                diagnostics.add(problem("RETURN_TYPE_NOT_IMPLEMENTED", source, oldReturn + " -> " + newReturn));
             }
+            if (!changed && !returnChanged) diagnostics.add(problem("EMPTY_PARAMETER_REWRITE", source, original.desc));
             if (!claimed.add(mapped)) diagnostics.add(problem("DUPLICATE_TARGET", source, mapped.toString()));
             if (ClassFiles.findMethod(target, declaration.name, declaration.desc) != null) {
                 diagnostics.add(problem("SIGNATURE_COLLISION", source,
                         target.name + "." + declaration.name + declaration.desc));
             }
             validateDispatch(target, original, source, hierarchy, diagnostics);
-            if (changed && Type.getReturnType(original.desc).equals(Type.getReturnType(declaration.desc))) {
+            if (changed || returnChanged) {
                 bindings.add(new ParameterRewriteBinding(source, mapped,
-                        new MethodKey(target.name, declaration.name, declaration.desc), original.access, remap, List.of()));
+                        new MethodKey(target.name, declaration.name, declaration.desc), original.access, remap, List.of(), List.of()));
             }
         }
         return List.copyOf(bindings);

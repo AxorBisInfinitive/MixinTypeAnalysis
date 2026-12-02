@@ -28,7 +28,7 @@ public final class Main {
         reverseOperands = true;
         verifyAlternatePath = true;
         long third = add(e.asLong(), f.asLong());
-        LOGGER.info("Results: {}, {}, {}", BlockPos.of(first), BlockPos.of(second), BlockPos.of(third));
+        LOGGER.info("Results: {}, {}, {}", format(first), format(second), format(third));
     }
 
     private static long add(long a, long b) {
@@ -61,6 +61,10 @@ public final class Main {
                 left.x() + right.x(),
                 left.y() + right.y(),
                 left.z() + right.z()).asLong();
+    }
+
+    private static String format(long packed) {
+        return BlockPos.of(packed).toString();
     }
 
     public record BlockPos(int x, int y, int z) {

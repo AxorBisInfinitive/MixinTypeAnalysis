@@ -16,7 +16,9 @@ import love.crysh.mixinta.analysis.plan.ReturnSite;
 import love.crysh.mixinta.analysis.plan.RepresentationPlan;
 import love.crysh.mixinta.analysis.plan.MethodOverwritePlan;
 import love.crysh.mixinta.analysis.plan.ParameterRewritePlan;
+import love.crysh.mixinta.analysis.plan.MethodBodyProjection;
 import love.crysh.mixinta.analysis.representation.RepresentationBatch;
+import love.crysh.mixinta.analysis.representation.MethodBodyRewriteAnalyzer;
 import love.crysh.mixinta.analysis.representation.PrimitiveReturnContainerPlanner;
 import love.crysh.mixinta.analysis.plan.RepresentationPlanMerger;
 import love.crysh.mixinta.bytecode.ClassByteSource;
@@ -149,19 +151,28 @@ public final class PreparedOverwrites {
                 migrations.stream().map(Migration::original).collect(java.util.stream.Collectors.toSet()), identities, inputHierarchy);
         inputSymbols.validateForms(identities.keySet(), inputHierarchy, diagnostics);
         TypedOverwriteException.throwIfErrors(diagnostics);
+        // 保留待迁移方法体中的调用绑定，普通覆盖安装后旧目标声明会被删除。
+        InputSymbols bodySymbols = parameterRewrites.isEmpty() ? InputSymbols.empty()
+                : InputSymbols.freeze(nodes, Set.of(), identities, inputHierarchy);
         MethodOverwritePlan methodOverwrites = new MethodOverwritePlan(bindings);
         Set<String> overwrites = new java.util.LinkedHashSet<>(methodOverwrites.apply(nodes, resources));
         List<ParameterRewritePlan> parameterPlans = new ArrayList<>();
+        Map<MethodKey, Migration> bodyTargets = new HashMap<>();
+        migrations.forEach(migration -> bodyTargets.put(migration.original(), migration));
         for (ParameterRewriteBinding binding : parameterRewrites) {
-            ParameterRewritePlan plan = ParameterRewritePlan.analyze(binding, nodes, diagnostics);
+            ParameterRewritePlan plan = MethodBodyRewriteAnalyzer.analyze(binding, nodes, bodyTargets, bodySymbols,
+                    inputHierarchy, diagnostics);
             if (plan != null) parameterPlans.add(plan);
         }
         TypedOverwriteException.throwIfErrors(diagnostics);
+        Map<MethodKey, MethodBodyProjection> projections = new HashMap<>();
         for (ParameterRewritePlan plan : parameterPlans) {
-            plan.apply(nodes, diagnostics);
+            MethodBodyProjection projection = plan.apply(nodes, diagnostics);
+            if (projection != null) projections.put(projection.implementation(), projection);
             overwrites.add(plan.binding().original().owner());
         }
         TypedOverwriteException.throwIfErrors(diagnostics);
+        ProjectedDiagnostics projectedDiagnostics = new ProjectedDiagnostics(projections);
         ClassHierarchy hierarchy = new ClassHierarchy(nodes, resources);
         java.util.function.BiConsumer<MethodKey, MethodKey> finalConflict = (child, ancestor) -> {
             Diagnostic conflict = problem("FINAL_OVERRIDE_CONFLICT", child, -1, "Overrides final method " + ancestor);
@@ -187,7 +198,7 @@ public final class PreparedOverwrites {
                 diagnostics.add(problem("MISSING_HIERARCHY", null, -1, failure.getMessage()));
             }
         }
-        TypedOverwriteException.throwIfErrors(diagnostics);
+        projectedDiagnostics.throwIfErrors(diagnostics);
         ClassHierarchy outputHierarchy = hierarchy;
         Map<MethodKey, Migration> referenceTargets = new HashMap<>();
         migrations.stream().filter(migration -> !migration.representations().isEmpty())
@@ -227,7 +238,7 @@ public final class PreparedOverwrites {
                 }
             }
         }
-        TypedOverwriteException.throwIfErrors(diagnostics);
+        projectedDiagnostics.throwIfErrors(diagnostics);
         Map<MethodKey, Migration> byTarget = new HashMap<>();
         List<RepresentationMigration> representations = new ArrayList<>();
         for (Migration migration : migrations) {
@@ -238,7 +249,7 @@ public final class PreparedOverwrites {
                 representations.addAll(resolved);
             }
         }
-        TypedOverwriteException.throwIfErrors(diagnostics);
+        projectedDiagnostics.throwIfErrors(diagnostics);
         List<RepresentationPlan> representationPlans = new ArrayList<>();
         if (!representations.isEmpty()) {
             var batch = RepresentationBatch.analyze(representations, nodes, byTarget, inputSymbols, hierarchy, metrics);
@@ -278,11 +289,11 @@ public final class PreparedOverwrites {
                 }
             }
         }
-        TypedOverwriteException.throwIfErrors(diagnostics);
+        projectedDiagnostics.throwIfErrors(diagnostics);
         validateLocalCapacity(nodes, representationPlans, calls, returns, diagnostics);
-        TypedOverwriteException.throwIfErrors(diagnostics);
+        projectedDiagnostics.throwIfErrors(diagnostics);
         return new TransformationPlan(snapshot, migrations, calls, returns, representationPlans,
-                parameterPlans, methodOverwrites, overwrites, resources);
+                parameterPlans, projections, methodOverwrites, overwrites, resources);
     }
 
     private static void validateLocalCapacity(Map<String, ClassNode> classes, List<RepresentationPlan> plans,

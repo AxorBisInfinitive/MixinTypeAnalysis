@@ -14,9 +14,10 @@ import org.objectweb.asm.tree.MethodNode;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
-/** Resolves static invocation rules attached to typed helper methods. */
+/** 按迁移声明和最终目标绑定解析静态算法规则。 */
 public final class AlgorithmRuleReader {
     private static final String RULE = "Llove/crysh/mixinta/anno/TypeRule;";
     private static final String RULE_LIST = "Llove/crysh/mixinta/anno/TypeRule$List;";
@@ -25,12 +26,10 @@ public final class AlgorithmRuleReader {
     }
 
     public static List<AlgorithmRule> read(ParameterRewriteBinding migration, List<ClassNode> mixins,
-            ClassHierarchy hierarchy, List<Diagnostic> diagnostics) {
+            ClassHierarchy hierarchy, Map<String, List<String>> effectiveTargets, List<Diagnostic> diagnostics) {
         List<AlgorithmRule> rules = new ArrayList<>();
         Set<String> ids = new HashSet<>();
         for (ClassNode mixin : mixins) {
-            boolean hasLocalRewrite = mixin.methods.stream().filter(method ->
-                    ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_REWRITE_PARAMETER) != null).count() == 1;
             RepresentationRuleReader.assignRuleIds(mixin);
             for (MethodNode helper : mixin.methods) {
                 for (AnnotationNode annotation : annotations(helper)) {
@@ -43,8 +42,9 @@ public final class AlgorithmRuleReader {
                         continue;
                     }
                     String declaredMigration = explicitMigration;
-                    if (declaredMigration.isEmpty() && mixin.name.equals(migration.declaration().owner()) && hasLocalRewrite) {
-                        declaredMigration = declarationKey(migration.declaration());
+                    MethodKey localBinding = implicitBinding(mixin, helper);
+                    if (declaredMigration.isEmpty() && localBinding != null) {
+                        declaredMigration = declarationKey(localBinding);
                     }
                     if (declaredMigration.isEmpty()) {
                         diagnostics.add(problem("ALGORITHM_RULE_BINDING_REQUIRED", migration.original(),
@@ -59,7 +59,7 @@ public final class AlgorithmRuleReader {
                         continue;
                     }
                     if (!parsedMigration.equals(migration.declaration())) continue;
-                    if (!targets(mixin, migration.original().owner())) {
+                    if (!RepresentationRuleReader.ruleTargets(mixin, mixin.name, migration.original().owner(), effectiveTargets)) {
                         diagnostics.add(problem("ALGORITHM_RULE_TARGET_MISMATCH", migration.original(), mixin.name));
                         continue;
                     }
@@ -87,7 +87,13 @@ public final class AlgorithmRuleReader {
                         diagnostics.add(problem("INVALID_ALGORITHM_SELECTOR", migration.original(), invalid.getMessage()));
                         continue;
                     }
-                    MethodKey resolved = hierarchy.resolve(operation.owner(), operation.name(), operation.descriptor());
+                    MethodKey resolved;
+                    try {
+                        resolved = hierarchy.resolve(operation.owner(), operation.name(), operation.descriptor());
+                    } catch (IllegalArgumentException missing) {
+                        diagnostics.add(problem("MISSING_HIERARCHY", migration.original(), missing.getMessage()));
+                        continue;
+                    }
                     if (resolved == null) {
                         diagnostics.add(problem("ALGORITHM_OPERATION_NOT_FOUND", migration.original(), operation.toString()));
                         continue;
@@ -104,18 +110,49 @@ public final class AlgorithmRuleReader {
                     }
                     Type[] oldArguments = Type.getArgumentTypes(operation.descriptor());
                     Type[] newArguments = Type.getArgumentTypes(helper.desc);
+                    Type oldReturn = Type.getReturnType(operation.descriptor());
+                    Type newReturn = Type.getReturnType(helper.desc);
                     if (oldArguments.length != newArguments.length
-                            || !Type.getReturnType(operation.descriptor()).equals(Type.getReturnType(helper.desc))) {
+                            || !supportedChange(oldReturn, newReturn)
+                            || !java.util.stream.IntStream.range(0, oldArguments.length)
+                                    .allMatch(index -> supportedChange(oldArguments[index], newArguments[index]))) {
                         diagnostics.add(problem("INVALID_ALGORITHM_HELPER_DESCRIPTOR", migration.original(),
                                 operation + " -> " + helper.name + helper.desc));
                         continue;
                     }
-                    rules.add(new AlgorithmRule(id, operation,
+                    int version = (int) ClassFiles.value(annotation, "version", 1);
+                    if (version < 1) {
+                        diagnostics.add(problem("INVALID_ALGORITHM_VERSION", migration.original(), id));
+                        continue;
+                    }
+                    rules.add(new AlgorithmRule(id, version, resolved,
                             new MethodKey(mixin.name, helper.name, helper.desc), declaredMigration));
                 }
             }
         }
         return List.copyOf(rules);
+    }
+
+    private static boolean supportedChange(Type before, Type after) {
+        return before.equals(after) || before.equals(Type.LONG_TYPE) && after.getSort() == Type.OBJECT;
+    }
+
+    /** 多声明时按 helper 签名中的表示选择唯一声明，中间表示无法唯一归属时须显式绑定。 */
+    static MethodKey implicitBinding(ClassNode mixin, MethodNode helper) {
+        List<MethodNode> candidates = mixin.methods.stream().filter(method ->
+                ClassFiles.annotation(method.visibleAnnotations, MixinAnnotations.TYPED_REWRITE_PARAMETER) != null).toList();
+        if (candidates.size() != 1) {
+            Set<Type> helperTypes = new HashSet<>(List.of(Type.getArgumentTypes(helper.desc)));
+            helperTypes.add(Type.getReturnType(helper.desc));
+            candidates = candidates.stream().filter(method -> {
+                List<Type> types = new ArrayList<>(List.of(Type.getArgumentTypes(method.desc)));
+                types.add(Type.getReturnType(method.desc));
+                return types.stream().anyMatch(type -> type.getSort() == Type.OBJECT && helperTypes.contains(type));
+            }).toList();
+        }
+        if (candidates.size() != 1) return null;
+        MethodNode declaration = candidates.getFirst();
+        return new MethodKey(mixin.name, declaration.name, declaration.desc);
     }
 
     private static List<AnnotationNode> annotations(MethodNode method) {
@@ -127,16 +164,6 @@ public final class AlgorithmRuleReader {
             values.forEach(value -> result.add((AnnotationNode) value));
         }
         return result;
-    }
-
-    private static boolean targets(ClassNode mixin, String target) {
-        AnnotationNode annotation = ClassFiles.annotation(mixin.invisibleAnnotations, MixinAnnotations.MIXIN);
-        if (annotation == null) annotation = ClassFiles.annotation(mixin.visibleAnnotations, MixinAnnotations.MIXIN);
-        if (annotation == null) return false;
-        List<?> values = (List<?>) ClassFiles.value(annotation, "value", List.of());
-        List<?> names = (List<?>) ClassFiles.value(annotation, "targets", List.of());
-        return values.stream().anyMatch(value -> ((Type) value).getInternalName().equals(target))
-                || names.stream().anyMatch(value -> value.toString().replace('.', '/').equals(target));
     }
 
     private static String declarationKey(MethodKey method) {

@@ -110,6 +110,89 @@ class TypedOverwriteIT {
     }
 
     @Test
+    void propagatesAlgorithmResultsThroughOriginalLoopsAndReturnsWithFabric() throws Exception {
+        Result result = launch(Map.of(
+                "love.crysh.exp.BlockPos", """
+                        package love.crysh.exp;
+                        public record BlockPos(int x, int y, int z) {
+                            public long withIgnored(long unused) { return asLong(); }
+                            public long asLong() {
+                                return ((long)x & 0x3FFFFFFL) << 38
+                                        | ((long)z & 0x3FFFFFFL) << 12 | (long)y & 0xFFFL;
+                            }
+                        }
+                        """,
+                SUBJECT, """
+                        package love.crysh.exp;
+                        public final class Subject {
+                            private static long legacyAdd(long a, long b) { return 0; }
+                            private static long add(long a, long b, int count) {
+                                long result = a;
+                                try {
+                                    long zero = new BlockPos(0, 0, 0).withIgnored(a);
+                                    result = legacyAdd(result, zero);
+                                    for (int index = 0; index < count; index++) {
+                                        if ((index & 1) == 0) result = legacyAdd(result, b);
+                                        else result = legacyAdd(b, result);
+                                    }
+                                    long saved = result;
+                                    result = 1234L;
+                                    System.out.println("LONG_BOUNDARY=" + result);
+                                    return saved;
+                                } finally {
+                                    System.out.println("PRESERVED_FINALLY");
+                                }
+                            }
+                            private static String format(long packed) { return Long.toString(packed); }
+                            public static String run() {
+                                long result = add(new BlockPos(33554431, 2047, -33554432).asLong(),
+                                        new BlockPos(1, 1, -1).asLong(), 3);
+                                return format(result);
+                            }
+                        }
+                        """,
+                "love.crysh.exp.Main", """
+                        package love.crysh.exp;
+                        public final class Main {
+                            public static void main(String[] args) {
+                                System.out.println("BUSINESS_EXECUTED");
+                                System.out.println("RESULT=" + Subject.run());
+                            }
+                        }
+                        """), Map.of("SubjectMixin", mixin("SubjectMixin", 1000, """
+                        @love.crysh.mixinta.anno.TypedRewriteParameter(method="add(JJI)J", remap=false)
+                        private static love.crysh.exp.BlockPos add(love.crysh.exp.BlockPos a,
+                                love.crysh.exp.BlockPos b, int count) { return null; }
+
+                        @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.ALGORITHM,
+                                method="love.crysh.exp.Subject.legacyAdd(JJ)J")
+                        private static love.crysh.exp.BlockPos addPositions(love.crysh.exp.BlockPos a,
+                                love.crysh.exp.BlockPos b) {
+                            return new love.crysh.exp.BlockPos(a.x() + b.x(), a.y() + b.y(), a.z() + b.z());
+                        }
+                        @love.crysh.mixinta.anno.TypedOverwrite(method="format(J)Ljava/lang/String;")
+                        private static String format(love.crysh.exp.BlockPos value) { return value.toString(); }
+
+                        @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,
+                                method="love.crysh.exp.BlockPos.asLong()J")
+                        @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,
+                                method="love.crysh.exp.BlockPos.withIgnored(J)J")
+                        private static love.crysh.exp.BlockPos keep(love.crysh.exp.BlockPos value) { return value; }
+                        """)), List.of("-Dmixinta.debug.export=true", "-Duser.dir=" + temporary));
+        result.success();
+        result.contains("PRESERVED_FINALLY", "LONG_BOUNDARY=1234", "RESULT=BlockPos[x=33554434, y=2050, z=-33554435]");
+        var subject = love.crysh.mixinta.bytecode.ClassFiles.read(Files.readAllBytes(
+                temporary.resolve(".mixinta.out/class/love/crysh/exp/Subject.class")));
+        var add = love.crysh.mixinta.bytecode.ClassFiles.findMethod(subject, "add",
+                "(Llove/crysh/exp/BlockPos;Llove/crysh/exp/BlockPos;I)Llove/crysh/exp/BlockPos;");
+        assertNotNull(add);
+        assertTrue(java.util.Arrays.stream(add.instructions.toArray()).anyMatch(instruction ->
+                instruction.getOpcode() == org.objectweb.asm.Opcodes.ARETURN));
+        assertFalse(java.util.Arrays.stream(add.instructions.toArray()).anyMatch(instruction ->
+                instruction.getOpcode() == org.objectweb.asm.Opcodes.LRETURN));
+    }
+
+    @Test
     void rejectsReferenceReturnWithoutTheRequiredEncoderBeforeBusinessStarts() throws Exception {
         Result result = launch(Map.of(
                 SUBJECT, "package love.crysh.exp; public final class Subject { public static long value(){return 1;} public static long lookup(long value){return value;} public static long run(){long value=value();return value^3L;} }",

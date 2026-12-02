@@ -79,6 +79,7 @@ public final class TypedOverwriteAnalyzer {
         List<Diagnostic> diagnostics = new ArrayList<>();
         Map<String, ClassNode> targets = AnalysisClassReader.readAll(originalSnapshot, diagnostics);
         Map<String, ClassNode> mixins = AnalysisClassReader.readAll(ClassFiles.snapshot(mixinClasses), diagnostics);
+        RepresentationRuleReader.validateBindings(mixins, diagnostics);
         ClassHierarchy hierarchy = new ClassHierarchy(targets, resources);
         List<Migration> migrations = new ArrayList<>();
         List<ParameterRewriteBinding> parameterRewrites = new ArrayList<>();
@@ -191,10 +192,15 @@ public final class TypedOverwriteAnalyzer {
                         declarationMethod, mixin.name, targets, mixins, hierarchy, diagnostics, effectiveTargets);
                 binding = new ParameterRewriteBinding(binding.declaration(), binding.original(), binding.implementation(),
                         binding.access(), binding.remap(), AlgorithmRuleReader.read(binding,
-                                new ArrayList<>(mixins.values()), hierarchy, diagnostics));
+                                new ArrayList<>(mixins.values()), hierarchy, effectiveTargets, diagnostics),
+                        RepresentationRuleReader.readRewriteRules(binding, declarationMethod, mixins, hierarchy,
+                                effectiveTargets, diagnostics));
                 if (!claimed.add(binding.original())) {
                     diagnostics.add(problem("DUPLICATE_TARGET", binding.declaration(), binding.original().toString()));
                     continue;
+                }
+                if (!implementations.add(binding.implementation())) {
+                    diagnostics.add(problem("SIGNATURE_COLLISION", binding.declaration(), binding.implementation().toString()));
                 }
                 parameterRewrites.add(binding);
                 migrations.add(new Migration(binding.original(), binding.implementation(), binding.access(), representations));
