@@ -46,6 +46,507 @@ class TypedRewriteParameterTest {
             """;
 
     @Test
+    void widensPrimitiveParametersAndRewritesIntegerAddition() throws Exception {
+        var fixture = BytecodeFixtures.fixture("""
+                public static int sum(int a, int b) {
+                    int result = a + b;
+                    return result;
+                }
+                """, """
+                @love.crysh.mixinta.anno.TypedRewriteParameter(method="sum(II)I", remap=false)
+                public static long sum(long a, long b) { return 0L; }
+                """);
+
+        var output = fixture.transform();
+
+        BytecodeFixtures.verify(output);
+        Class<?> subject = BytecodeFixtures.loader(output).loadClass("sample.Subject");
+        assertEquals(4294967294L, subject.getMethod("sum", long.class, long.class)
+                .invoke(null, 2147483647L, 2147483647L));
+        var transformed = ClassFiles.read(output.get("sample/Subject"));
+        var method = ClassFiles.findMethod(transformed, "sum", "(JJ)J");
+        assertTrue(Arrays.stream(method.instructions.toArray()).anyMatch(instruction -> instruction.getOpcode() == Opcodes.LADD));
+        assertTrue(Arrays.stream(method.instructions.toArray()).anyMatch(instruction -> instruction.getOpcode() == Opcodes.LRETURN));
+    }
+
+    @Test
+    void narrowsPrimitiveParametersAndRewritesLongAdditionWithoutSlotOverlap() throws Exception {
+        var fixture = BytecodeFixtures.fixture("""
+                public static long sum(long a, long b) {
+                    long result = a + b;
+                    return result;
+                }
+                """, """
+                @love.crysh.mixinta.anno.TypedRewriteParameter(method="sum(JJ)J", remap=false)
+                public static int sum(int a, int b) { return 0; }
+                """);
+
+        var output = fixture.transform();
+
+        BytecodeFixtures.verify(output);
+        Class<?> subject = BytecodeFixtures.loader(output).loadClass("sample.Subject");
+        assertEquals(42, subject.getMethod("sum", int.class, int.class).invoke(null, 19, 23));
+        var method = ClassFiles.findMethod(ClassFiles.read(output.get("sample/Subject")), "sum", "(II)I");
+        assertTrue(Arrays.stream(method.instructions.toArray()).anyMatch(instruction -> instruction.getOpcode() == Opcodes.IADD));
+    }
+
+    @Test
+    void convertsFloatParametersAndReturnToDoubleAcrossALocal() throws Exception {
+        var fixture = BytecodeFixtures.fixture("""
+                public static float scale(float value) {
+                    float result = value * 1.5f;
+                    return result;
+                }
+                """, """
+                @love.crysh.mixinta.anno.TypedRewriteParameter(method="scale(F)F", remap=false)
+                public static double scale(double value) { return 0.0; }
+                """);
+
+        var output = fixture.transform();
+
+        BytecodeFixtures.verify(output);
+        Class<?> subject = BytecodeFixtures.loader(output).loadClass("sample.Subject");
+        assertEquals(3.75, subject.getMethod("scale", double.class).invoke(null, 2.5));
+        var method = ClassFiles.findMethod(ClassFiles.read(output.get("sample/Subject")), "scale", "(D)D");
+        assertTrue(Arrays.stream(method.instructions.toArray()).anyMatch(instruction -> instruction.getOpcode() == Opcodes.DMUL));
+    }
+
+    @Test
+    void propagatesPrimitiveMigrationBetweenTypedRewriteParameterMethods() throws Exception {
+        var fixture = BytecodeFixtures.fixture("""
+                private static int inner(int value, int count) {
+                    int result = value / 2;
+                    for (int index = 0; index < count; index++) {
+                        result += (index & 1) == 0 ? 1 : 2;
+                    }
+                    return result;
+                }
+                public static double outer(int value, int count) { return inner(value, count); }
+                """, """
+                @love.crysh.mixinta.anno.TypedRewriteParameter(method="inner(II)I", remap=false)
+                private static double inner(double value, int count) { return 0.0d; }
+                @love.crysh.mixinta.anno.TypedRewriteParameter(method="outer(II)D", remap=false)
+                public static double outer(double value, int count) { return 0.0d; }
+                """);
+
+        var output = fixture.transform();
+
+        BytecodeFixtures.verify(output);
+        Class<?> subject = BytecodeFixtures.loader(output).loadClass("sample.Subject");
+        assertEquals(4.5, subject.getMethod("outer", double.class, int.class).invoke(null, 1.0d, 3));
+    }
+
+    @Test
+    void propagatesMigratedCallReturnThroughLocalAndBoxingConsumer() throws Exception {
+        var fixture = BytecodeFixtures.fixture("""
+                private static int inner(int value) { return value / 2; }
+                public static Object display(int value) {
+                    int result = inner(value);
+                    return Integer.valueOf(result);
+                }
+                """, """
+                @love.crysh.mixinta.anno.TypedRewriteParameter(method="inner(I)I", remap=false)
+                private static double inner(double value) { return 0.0d; }
+                """);
+
+        var output = fixture.transform();
+
+        BytecodeFixtures.verify(output);
+        Class<?> subject = BytecodeFixtures.loader(output).loadClass("sample.Subject");
+        assertEquals(3.5d, subject.getMethod("display", int.class).invoke(null, 7));
+        var display = ClassFiles.findMethod(ClassFiles.read(output.get("sample/Subject")), "display", "(I)Ljava/lang/Object;");
+        assertTrue(Arrays.stream(display.instructions.toArray()).anyMatch(instruction -> instruction instanceof MethodInsnNode call
+                && call.owner.equals("java/lang/Double") && call.name.equals("valueOf")
+                && call.desc.equals("(D)Ljava/lang/Double;")));
+        assertFalse(Arrays.stream(display.instructions.toArray()).anyMatch(instruction -> instruction.getOpcode() == Opcodes.D2I));
+    }
+
+    @Test
+    void combinesNumericAndReferenceParameterMigrationInOneMethod() throws Exception {
+        var fixture = BytecodeFixtures.fixture("""
+                private static long choose(int count, long packed) {
+                    int doubled = count + count;
+                    long result = packed;
+                    return result;
+                }
+                public static long run() { return choose(1, new Pos(37).packed()); }
+                """, """
+                @love.crysh.mixinta.anno.TypedRewriteParameter(method="choose(IJ)J", remap=false)
+                private static long choose(double count, Pos packed) { return 0L; }
+                @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,
+                        method="sample.Pos.packed()J")
+                private static Pos keep(Pos value) { return value; }
+                @love.crysh.mixinta.anno.TypeRule(love.crysh.mixinta.anno.TypeRule.Kind.ENCODE)
+                private static long encode(Pos value) { return value.packed(); }
+                """, TYPES);
+
+        var output = fixture.transform();
+
+        BytecodeFixtures.verify(output);
+        Class<?> subject = BytecodeFixtures.loader(output).loadClass("sample.Subject");
+        assertEquals(37L, subject.getMethod("run").invoke(null));
+        var transformed = ClassFiles.read(output.get("sample/Subject"));
+        assertNotNull(ClassFiles.findMethod(transformed, "choose", "(DLsample/Pos;)J"));
+        var choose = ClassFiles.findMethod(transformed, "choose", "(DLsample/Pos;)J");
+        assertTrue(Arrays.stream(choose.instructions.toArray()).anyMatch(instruction -> instruction.getOpcode() == Opcodes.DADD));
+        assertTrue(Arrays.stream(choose.instructions.toArray()).anyMatch(instruction -> instruction instanceof MethodInsnNode call
+                && call.name.equals("encode") && call.desc.equals("(Lsample/Pos;)J")));
+    }
+
+    @Test
+    void combinesNumericParameterAndReferenceReturnMigrationInOneMethod() throws Exception {
+        var fixture = BytecodeFixtures.fixture("""
+                private static long choose(int count, long packed) {
+                    int doubled = count + count;
+                    return packed;
+                }
+                """, """
+                @love.crysh.mixinta.anno.TypedRewriteParameter(method="choose(IJ)J", remap=false)
+                private static Pos choose(double count, Pos packed) { return null; }
+                """, TYPES);
+
+        var output = fixture.transform();
+
+        BytecodeFixtures.verify(output);
+        var loader = BytecodeFixtures.loader(output);
+        Class<?> subject = loader.loadClass("sample.Subject");
+        Class<?> position = loader.loadClass("sample.Pos");
+        Object input = position.getConstructor(long.class).newInstance(91L);
+        var method = subject.getDeclaredMethod("choose", double.class, position);
+        method.setAccessible(true);
+        Object result = method.invoke(null, 1.5d, input);
+        assertEquals(input, result);
+        var choose = ClassFiles.findMethod(ClassFiles.read(output.get("sample/Subject")), "choose",
+                "(DLsample/Pos;)Lsample/Pos;");
+        assertTrue(Arrays.stream(choose.instructions.toArray()).anyMatch(instruction -> instruction.getOpcode() == Opcodes.DADD));
+        assertTrue(Arrays.stream(choose.instructions.toArray()).anyMatch(instruction -> instruction.getOpcode() == Opcodes.ARETURN));
+    }
+
+    @Test
+    void adaptsLongParameterThroughComparisonArithmeticAndUnchangedIntReturn() throws Exception {
+        var fixture = BytecodeFixtures.fixture("""
+                public static int absolute(int value) {
+                    if (value < 0) return -value;
+                    return value;
+                }
+                """, """
+                @love.crysh.mixinta.anno.TypedRewriteParameter(method="absolute(I)I", remap=false)
+                public static int absolute(long value) { return 0; }
+                """);
+
+        var output = fixture.transform();
+
+        BytecodeFixtures.verify(output);
+        Class<?> subject = BytecodeFixtures.loader(output).loadClass("sample.Subject");
+        assertEquals(7, subject.getMethod("absolute", long.class).invoke(null, -7L));
+        assertEquals(Integer.MIN_VALUE, subject.getMethod("absolute", long.class).invoke(null, 2147483648L));
+    }
+
+    @Test
+    void preservesFloatingComparisonNaNSemanticsWhenWideningToDouble() throws Exception {
+        var fixture = BytecodeFixtures.fixture("""
+                public static boolean less(float left, float right) { return left < right; }
+                """, """
+                @love.crysh.mixinta.anno.TypedRewriteParameter(method="less(FF)Z", remap=false)
+                public static boolean less(double left, double right) { return false; }
+                """);
+
+        var output = fixture.transform();
+
+        BytecodeFixtures.verify(output);
+        Class<?> subject = BytecodeFixtures.loader(output).loadClass("sample.Subject");
+        var less = subject.getMethod("less", double.class, double.class);
+        assertEquals(true, less.invoke(null, 1.0d, 2.0d));
+        assertEquals(false, less.invoke(null, Double.NaN, 2.0d));
+        var method = ClassFiles.findMethod(ClassFiles.read(output.get("sample/Subject")), "less", "(DD)Z");
+        assertTrue(Arrays.stream(method.instructions.toArray()).anyMatch(instruction -> instruction.getOpcode() == Opcodes.DCMPG));
+    }
+
+    @Test
+    void adaptsMigratedArrayIndexAndPrimitiveArrayStoreBoundaries() throws Exception {
+        var fixture = BytecodeFixtures.fixture("""
+                public static int get(int[] values, int index) { return values[index]; }
+                public static int put(int[] values, int value) { return values[0] = value; }
+                """, """
+                @love.crysh.mixinta.anno.TypedRewriteParameter(method="get([II)I", remap=false)
+                public static double get(int[] values, long index) { return 0.0; }
+                @love.crysh.mixinta.anno.TypedRewriteParameter(method="put([II)I", remap=false)
+                public static double put(int[] values, double value) { return 0.0; }
+                """);
+
+        var output = fixture.transform();
+
+        BytecodeFixtures.verify(output);
+        Class<?> subject = BytecodeFixtures.loader(output).loadClass("sample.Subject");
+        assertEquals(8.0, subject.getMethod("get", int[].class, long.class)
+                .invoke(null, new int[]{3, 8}, 1L));
+        int[] values = new int[1];
+        assertEquals(4294967297.0, subject.getMethod("put", int[].class, double.class)
+                .invoke(null, values, 4294967297.0));
+        assertEquals(Integer.MAX_VALUE, values[0]);
+    }
+
+    @Test
+    void castsMigratedArrayAllocationSizesAtTheJvmIntBoundary() throws Exception {
+        var fixture = BytecodeFixtures.fixture("""
+                public static int[] allocate(int size) { return new int[size]; }
+                """, """
+                @love.crysh.mixinta.anno.TypedRewriteParameter(method="allocate(I)[I", remap=false)
+                public static int[] allocate(long size) { return null; }
+                """);
+
+        var output = fixture.transform();
+
+        BytecodeFixtures.verify(output);
+        Class<?> subject = BytecodeFixtures.loader(output).loadClass("sample.Subject");
+        assertEquals(4, ((int[]) subject.getMethod("allocate", long.class).invoke(null, 4L)).length);
+    }
+
+    @Test
+    void adaptsMigratedValuesAtAnInvokedynamicDescriptorBoundary() throws Exception {
+        var fixture = BytecodeFixtures.fixture("""
+                public static String format(int value) { return "value=" + value; }
+                """, """
+                @love.crysh.mixinta.anno.TypedRewriteParameter(method="format(I)Ljava/lang/String;", remap=false)
+                public static String format(long value) { return null; }
+                """);
+
+        var output = fixture.transform();
+
+        BytecodeFixtures.verify(output);
+        Class<?> subject = BytecodeFixtures.loader(output).loadClass("sample.Subject");
+        assertEquals("value=1", subject.getMethod("format", long.class).invoke(null, 4294967297L));
+    }
+
+    @Test
+    void transformsAllFortyTwoNumericParameterAndReturnPairs() throws Exception {
+        List<String> types = List.of("byte", "short", "char", "int", "long", "float", "double");
+        StringBuilder targetMethods = new StringBuilder();
+        StringBuilder mixinMethods = new StringBuilder();
+        List<String> names = new ArrayList<>();
+        List<String> destinations = new ArrayList<>();
+        for (String source : types) {
+            for (String destination : types) {
+                if (source.equals(destination)) continue;
+                String name = "echo" + names.size();
+                names.add(name);
+                destinations.add(destination);
+                targetMethods.append("public static ").append(source).append(' ').append(name)
+                        .append('(').append(source).append(" value) { return value; }\n");
+                mixinMethods.append("@love.crysh.mixinta.anno.TypedRewriteParameter(method=\"")
+                        .append(name).append('(').append(descriptor(source)).append(')')
+                        .append(descriptor(source)).append("\", remap=false)\n")
+                        .append("public static ").append(destination).append(' ').append(name)
+                        .append('(').append(destination).append(" value) { return ")
+                        .append(primitiveDefault(destination)).append("; }\n");
+            }
+        }
+        var fixture = BytecodeFixtures.fixture(targetMethods.toString(), mixinMethods.toString());
+
+        var output = fixture.transform();
+
+        BytecodeFixtures.verify(output);
+        Class<?> subject = BytecodeFixtures.loader(output).loadClass("sample.Subject");
+        for (int index = 0; index < names.size(); index++) {
+            String destination = destinations.get(index);
+            Class<?> primitiveClass = primitiveClass(destination);
+            Object value = primitiveValue(destination);
+            assertEquals(value, subject.getMethod(names.get(index), primitiveClass).invoke(null, value), names.get(index));
+        }
+    }
+
+    @Test
+    void convertsAllNumericReturnTypePairsFromAnUnchangedIntParameter() throws Exception {
+        List<String> types = List.of("byte", "short", "char", "int", "long", "float", "double");
+        StringBuilder targetMethods = new StringBuilder();
+        StringBuilder mixinMethods = new StringBuilder();
+        List<String> names = new ArrayList<>();
+        List<String> destinations = new ArrayList<>();
+        for (String destination : types) {
+            for (String source : types) {
+                if (source.equals(destination)) continue;
+                String name = "returnValue" + names.size();
+                names.add(name);
+                destinations.add(destination);
+                targetMethods.append("public static ").append(source).append(' ').append(name)
+                        .append("(int value) { return ").append(source.equals("long") ? "value" : "(" + source + ") value")
+                        .append("; }\n");
+                mixinMethods.append("@love.crysh.mixinta.anno.TypedRewriteParameter(method=\"")
+                        .append(name).append('(').append("I)").append(descriptor(source))
+                        .append("\", remap=false)\npublic static ").append(destination).append(' ').append(name)
+                        .append("(int value) { return ").append(primitiveDefault(destination)).append("; }\n");
+            }
+        }
+        var fixture = BytecodeFixtures.fixture(targetMethods.toString(), mixinMethods.toString());
+
+        var output = fixture.transform();
+
+        BytecodeFixtures.verify(output);
+        Class<?> subject = BytecodeFixtures.loader(output).loadClass("sample.Subject");
+        for (int index = 0; index < names.size(); index++) {
+            String destination = destinations.get(index);
+            Object expected = switch (destination) {
+                case "byte" -> (byte) 123;
+                case "short" -> (short) 123;
+                case "char" -> (char) 123;
+                case "int" -> 123;
+                case "long" -> 123L;
+                case "float" -> 123.0f;
+                case "double" -> 123.0d;
+                default -> throw new IllegalArgumentException("Unknown primitive " + destination);
+            };
+            assertEquals(expected, subject.getMethod(names.get(index), int.class).invoke(null, 123), names.get(index));
+        }
+    }
+
+    private static String descriptor(String type) {
+        return switch (type) {
+            case "byte" -> "B";
+            case "short" -> "S";
+            case "char" -> "C";
+            case "int" -> "I";
+            case "long" -> "J";
+            case "float" -> "F";
+            case "double" -> "D";
+            default -> throw new IllegalArgumentException("Unknown primitive " + type);
+        };
+    }
+
+    private static String primitiveDefault(String type) {
+        return type.equals("long") ? "0L" : type.equals("float") ? "0.0f" : type.equals("double") ? "0.0d" : "0";
+    }
+
+    private static Class<?> primitiveClass(String type) {
+        return switch (type) {
+            case "byte" -> byte.class;
+            case "short" -> short.class;
+            case "char" -> char.class;
+            case "int" -> int.class;
+            case "long" -> long.class;
+            case "float" -> float.class;
+            case "double" -> double.class;
+            default -> throw new IllegalArgumentException("Unknown primitive " + type);
+        };
+    }
+
+    private static Object primitiveValue(String type) {
+        return switch (type) {
+            case "byte" -> (byte) 12;
+            case "short" -> (short) 1234;
+            case "char" -> 'A';
+            case "int" -> 12345;
+            case "long" -> 123456789L;
+            case "float" -> 12.5f;
+            case "double" -> 12.75d;
+            default -> throw new IllegalArgumentException("Unknown primitive " + type);
+        };
+    }
+
+    @Test
+    void migratesIntegerDivisionToDoubleAndCastsAtTheNewReturnBoundary() throws Exception {
+        var fixture = BytecodeFixtures.fixture("""
+                public static int divide(int a, int b) { return a / b; }
+                """, """
+                @love.crysh.mixinta.anno.TypedRewriteParameter(method="divide(II)I", remap=false)
+                public static double divide(double a, double b) { return 0.0; }
+                """);
+
+        var output = fixture.transform();
+
+        BytecodeFixtures.verify(output);
+        Class<?> subject = BytecodeFixtures.loader(output).loadClass("sample.Subject");
+        assertEquals(3.5, subject.getMethod("divide", double.class, double.class).invoke(null, 7.0, 2.0));
+        var transformed = ClassFiles.read(output.get("sample/Subject"));
+        var method = ClassFiles.findMethod(transformed, "divide", "(DD)D");
+        assertTrue(Arrays.stream(method.instructions.toArray()).anyMatch(instruction -> instruction.getOpcode() == Opcodes.DDIV));
+        assertTrue(Arrays.stream(method.instructions.toArray()).anyMatch(instruction -> instruction.getOpcode() == Opcodes.DRETURN));
+    }
+
+    @Test
+    void changesPrimitiveReturnWithoutWideningTheOriginalArithmetic() throws Exception {
+        var fixture = BytecodeFixtures.fixture("""
+                public static int sum(int a, int b) { return a + b; }
+                """, """
+                @love.crysh.mixinta.anno.TypedRewriteParameter(method="sum(II)I", remap=false)
+                public static long sum(int a, int b) { return 0L; }
+                """);
+
+        var output = fixture.transform();
+
+        BytecodeFixtures.verify(output);
+        Class<?> subject = BytecodeFixtures.loader(output).loadClass("sample.Subject");
+        assertEquals(-2L, subject.getMethod("sum", int.class, int.class)
+                .invoke(null, Integer.MAX_VALUE, Integer.MAX_VALUE));
+    }
+
+    @Test
+    void remapsWidenedLocalsAcrossBranchesAndLoops() throws Exception {
+        var fixture = BytecodeFixtures.fixture("""
+                public static int accumulate(int value, int count) {
+                    int result = value;
+                    while (count > 0) {
+                        if ((count & 1) == 0) result = result + 1;
+                        else result = result + 2;
+                        count--;
+                    }
+                    return result;
+                }
+                """, """
+                @love.crysh.mixinta.anno.TypedRewriteParameter(method="accumulate(II)I", remap=false)
+                public static double accumulate(double value, int count) { return 0.0; }
+                """);
+
+        var output = fixture.transform();
+
+        BytecodeFixtures.verify(output);
+        Class<?> subject = BytecodeFixtures.loader(output).loadClass("sample.Subject");
+        assertEquals(6.5, subject.getMethod("accumulate", double.class, int.class).invoke(null, 1.5, 3));
+    }
+
+    @Test
+    void widensLoopCounterAndExpandsIincForLongParameter() throws Exception {
+        var fixture = BytecodeFixtures.fixture("""
+                public static int sumUntil(int count) {
+                    int sum = 0;
+                    while (count > 0) {
+                        sum += count;
+                        count--;
+                    }
+                    return sum;
+                }
+                """, """
+                @love.crysh.mixinta.anno.TypedRewriteParameter(method="sumUntil(I)I", remap=false)
+                public static long sumUntil(long count) { return 0L; }
+                """);
+
+        var output = fixture.transform();
+
+        BytecodeFixtures.verify(output);
+        Class<?> subject = BytecodeFixtures.loader(output).loadClass("sample.Subject");
+        assertEquals(15L, subject.getMethod("sumUntil", long.class).invoke(null, 5L));
+    }
+
+    @Test
+    void adaptsMigratedValuesAtAnUnchangedPrimitiveCallBoundary() throws Exception {
+        var fixture = BytecodeFixtures.fixture("""
+                private static int consume(int value) { return value + 1; }
+                public static int apply(int value) { return consume(value); }
+                """, """
+                @love.crysh.mixinta.anno.TypedRewriteParameter(method="apply(I)I", remap=false)
+                public static double apply(double value) { return 0.0; }
+                """);
+
+        var output = fixture.transform();
+
+        BytecodeFixtures.verify(output);
+        Class<?> subject = BytecodeFixtures.loader(output).loadClass("sample.Subject");
+        assertEquals(4.0, subject.getMethod("apply", double.class).invoke(null, 3.75));
+        var method = ClassFiles.findMethod(ClassFiles.read(output.get("sample/Subject")), "apply", "(D)D");
+        assertTrue(Arrays.stream(method.instructions.toArray()).anyMatch(instruction -> instruction.getOpcode() == Opcodes.D2I));
+        assertTrue(Arrays.stream(method.instructions.toArray()).anyMatch(instruction -> instruction.getOpcode() == Opcodes.I2D));
+    }
+
+    @Test
     void propagatesAlgorithmResultsAcrossLoopAndBranches() throws Exception {
         var fixture = BytecodeFixtures.fixture("""
                 private static long add(long a,long b,int count){

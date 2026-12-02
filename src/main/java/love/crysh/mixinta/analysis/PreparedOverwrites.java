@@ -19,6 +19,7 @@ import love.crysh.mixinta.analysis.plan.ParameterRewritePlan;
 import love.crysh.mixinta.analysis.plan.MethodBodyProjection;
 import love.crysh.mixinta.analysis.representation.RepresentationBatch;
 import love.crysh.mixinta.analysis.representation.MethodBodyRewriteAnalyzer;
+import love.crysh.mixinta.analysis.representation.PrimitiveMethodBodyAnalyzer;
 import love.crysh.mixinta.analysis.representation.PrimitiveReturnContainerPlanner;
 import love.crysh.mixinta.analysis.plan.RepresentationPlanMerger;
 import love.crysh.mixinta.bytecode.ClassByteSource;
@@ -160,8 +161,19 @@ public final class PreparedOverwrites {
         Map<MethodKey, Migration> bodyTargets = new HashMap<>();
         migrations.forEach(migration -> bodyTargets.put(migration.original(), migration));
         for (ParameterRewriteBinding binding : parameterRewrites) {
-            ParameterRewritePlan plan = MethodBodyRewriteAnalyzer.analyze(binding, nodes, bodyTargets, bodySymbols,
-                    inputHierarchy, diagnostics);
+            boolean numericRewrite = hasNumericSignatureChange(binding);
+            boolean referenceRewrite = hasReferenceSignatureChange(binding);
+            ParameterRewritePlan numericPlan = numericRewrite
+                    ? PrimitiveMethodBodyAnalyzer.analyze(binding, nodes, bodyTargets, bodySymbols,
+                            inputHierarchy, diagnostics)
+                    : null;
+            ParameterRewritePlan referencePlan = referenceRewrite
+                    ? MethodBodyRewriteAnalyzer.analyze(binding, nodes, bodyTargets, bodySymbols,
+                            inputHierarchy, diagnostics)
+                    : null;
+            ParameterRewritePlan plan = numericPlan != null && referencePlan != null
+                    ? mergeMixedParameterPlans(numericPlan, referencePlan, nodes, diagnostics)
+                    : numericPlan != null ? numericPlan : referencePlan;
             if (plan != null) parameterPlans.add(plan);
         }
         TypedOverwriteException.throwIfErrors(diagnostics);
@@ -424,5 +436,126 @@ public final class PreparedOverwrites {
 
     private static Diagnostic problem(String code, MethodKey method, int instruction, String message) {
         return new Diagnostic(code, method, instruction, -1, message);
+    }
+
+    private static ParameterRewritePlan mergeMixedParameterPlans(ParameterRewritePlan numeric,
+            ParameterRewritePlan reference, Map<String, ClassNode> classes, List<Diagnostic> diagnostics) {
+        MethodKey method = numeric.binding().original();
+        Map<Integer, Type> localAccesses = mergeByKey(numeric.localAccesses(), reference.localAccesses(),
+                "MIXED_REWRITE_LOCAL_TYPE_CONFLICT", method, diagnostics);
+        Map<Integer, Type> increments = mergeByKey(numeric.increments(), reference.increments(),
+                "MIXED_REWRITE_LOCAL_TYPE_CONFLICT", method, diagnostics);
+        Map<Integer, MethodKey> returnEncoders = mergeByKey(numeric.returnEncoders(), reference.returnEncoders(),
+                "MIXED_REWRITE_RETURN_CONFLICT", method, diagnostics);
+        Map<Integer, List<Type>> sourceInputs = mergeByKey(numeric.sourceInputs(), reference.sourceInputs(),
+                "MIXED_REWRITE_CALL_CONFLICT", method, diagnostics);
+        Map<Integer, ParameterRewritePlan.Invocation> invocationsByIndex = new java.util.LinkedHashMap<>();
+        numeric.invocations().forEach(invocation -> invocationsByIndex.put(invocation.instruction(), invocation));
+        for (ParameterRewritePlan.Invocation invocation : reference.invocations()) {
+            ParameterRewritePlan.Invocation previous = invocationsByIndex.putIfAbsent(invocation.instruction(), invocation);
+            if (previous == null) {
+                continue;
+            } else if (!previous.equals(invocation)) {
+                diagnostics.add(problem("MIXED_REWRITE_CALL_CONFLICT", method, invocation.instruction(),
+                        previous.replacement() + " conflicts with " + invocation.replacement()));
+            }
+        }
+        List<ParameterRewritePlan.LocalRange> localRanges = mergeLocalRanges(numeric.localRanges(),
+                reference.localRanges(), method, diagnostics);
+        var mergedOperations = RepresentationPlanMerger.merge(
+                List.of(numeric.operations(), reference.operations()), classes);
+        mergedOperations.conflicts().forEach(conflict -> diagnostics.add(problem(conflict.code(),
+                conflict.location().method(), conflict.location().instruction(), conflict.message())));
+        if (diagnostics.stream().anyMatch(diagnostic -> diagnostic.method() != null
+                && diagnostic.method().equals(method)
+                && diagnostic.code().startsWith("MIXED_REWRITE_")) || mergedOperations.plan().isEmpty()) {
+            return null;
+        }
+        MethodNode target = ClassFiles.findMethod(classes.get(method.owner()), method.name(), method.descriptor());
+        int baseLocals = target.maxLocals
+                + ParameterRewritePlan.entrySlots(target.access, numeric.binding().implementation().descriptor());
+        int referenceTemporaries = Math.max(0, reference.requiredLocals() - baseLocals);
+        int requiredLocals = numeric.requiredLocals() + referenceTemporaries;
+        if (requiredLocals > 65535) {
+            diagnostics.add(problem("LOCAL_VARIABLE_LIMIT", method, -1,
+                    "Combined parameter rewrite requires " + requiredLocals + " local slots"));
+            return null;
+        }
+        return new ParameterRewritePlan(numeric.binding(), localAccesses, localRanges,
+                union(numeric.referenceReturns(), reference.referenceReturns()), returnEncoders,
+                List.copyOf(invocationsByIndex.values()),
+                sourceInputs, mergedOperations.plan().orElseThrow(), numeric.localSlots(),
+                numeric.primitiveOperations(), increments, numeric.instructionCount(), requiredLocals);
+    }
+
+    private static List<ParameterRewritePlan.LocalRange> mergeLocalRanges(
+            List<ParameterRewritePlan.LocalRange> first, List<ParameterRewritePlan.LocalRange> second,
+            MethodKey method, List<Diagnostic> diagnostics) {
+        List<ParameterRewritePlan.LocalRange> result = new ArrayList<>(first);
+        for (ParameterRewritePlan.LocalRange candidate : second) {
+            ParameterRewritePlan.LocalRange merged = candidate;
+            for (int index = 0; index < result.size(); index++) {
+                ParameterRewritePlan.LocalRange existing = result.get(index);
+                if (existing.entry() != merged.entry()
+                        || existing.end() < merged.start() || merged.end() < existing.start()) continue;
+                if (!existing.type().equals(merged.type())) {
+                    diagnostics.add(problem("MIXED_REWRITE_LOCAL_TYPE_CONFLICT", method, merged.start(),
+                            "Local variable entry " + merged.entry() + " requires both "
+                                    + existing.type() + " and " + merged.type()));
+                    merged = null;
+                    break;
+                }
+                merged = new ParameterRewritePlan.LocalRange(merged.entry(),
+                        Math.min(existing.start(), merged.start()), Math.max(existing.end(), merged.end()), merged.type());
+                result.remove(index--);
+            }
+            if (merged != null) result.add(merged);
+        }
+        return List.copyOf(result);
+    }
+
+    private static <T> Map<Integer, T> mergeByKey(Map<Integer, T> first, Map<Integer, T> second,
+            String code, MethodKey method, List<Diagnostic> diagnostics) {
+        Map<Integer, T> result = new HashMap<>(first);
+        second.forEach((index, value) -> {
+            T previous = result.putIfAbsent(index, value);
+            if (previous != null && !previous.equals(value)) {
+                diagnostics.add(problem(code, method, index, previous + " conflicts with " + value));
+            }
+        });
+        return Map.copyOf(result);
+    }
+
+    private static <T> Set<T> union(Set<T> first, Set<T> second) {
+        Set<T> result = new java.util.LinkedHashSet<>(first);
+        result.addAll(second);
+        return Set.copyOf(result);
+    }
+
+    private static boolean hasNumericSignatureChange(ParameterRewriteBinding binding) {
+        Type[] oldParameters = Type.getArgumentTypes(binding.original().descriptor());
+        Type[] newParameters = Type.getArgumentTypes(binding.implementation().descriptor());
+        for (int index = 0; index < oldParameters.length; index++) {
+            if (!oldParameters[index].equals(newParameters[index])
+                    && love.crysh.mixinta.bytecode.PrimitiveConversions.isNumeric(oldParameters[index])
+                    && love.crysh.mixinta.bytecode.PrimitiveConversions.isNumeric(newParameters[index])) return true;
+        }
+        Type oldReturn = Type.getReturnType(binding.original().descriptor());
+        Type newReturn = Type.getReturnType(binding.implementation().descriptor());
+        return !oldReturn.equals(newReturn)
+                && love.crysh.mixinta.bytecode.PrimitiveConversions.isNumeric(oldReturn)
+                && love.crysh.mixinta.bytecode.PrimitiveConversions.isNumeric(newReturn);
+    }
+
+    private static boolean hasReferenceSignatureChange(ParameterRewriteBinding binding) {
+        Type[] oldParameters = Type.getArgumentTypes(binding.original().descriptor());
+        Type[] newParameters = Type.getArgumentTypes(binding.implementation().descriptor());
+        for (int index = 0; index < oldParameters.length; index++) {
+            if (!oldParameters[index].equals(newParameters[index])
+                    && oldParameters[index].equals(Type.LONG_TYPE)
+                    && newParameters[index].getSort() == Type.OBJECT) return true;
+        }
+        return Type.getReturnType(binding.original().descriptor()).equals(Type.LONG_TYPE)
+                && Type.getReturnType(binding.implementation().descriptor()).getSort() == Type.OBJECT;
     }
 }

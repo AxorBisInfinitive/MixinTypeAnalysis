@@ -526,7 +526,7 @@ public final class MethodBodyRewriteAnalyzer {
         int required = method.maxLocals + ParameterRewritePlan.entrySlots(method.access, binding.implementation().descriptor()) + temporaries;
         if (required > 65535) problem("LOCAL_VARIABLE_LIMIT", -1, -1, "Method body transformation requires " + required + " local slots");
         return new ParameterRewritePlan(binding, locals, localRanges, returns, encoders, calls, sourceInputs, operationsPlan,
-                flow.instructionCount(), required);
+                Map.of(), List.of(), Map.of(), flow.instructionCount(), required);
     }
 
     private void localMetadata(List<ParameterRewritePlan.LocalRange> ranges) {

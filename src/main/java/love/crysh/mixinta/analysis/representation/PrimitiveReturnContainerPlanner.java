@@ -257,8 +257,7 @@ public final class PrimitiveReturnContainerPlanner {
     private static ElementType elementType(Migration migration) {
         Type original = Type.getReturnType(migration.original().descriptor());
         Type replacement = Type.getReturnType(migration.implementation().descriptor());
-        if (original.getSort() < Type.BYTE || original.getSort() > Type.DOUBLE
-                || replacement.getSort() < Type.BYTE || replacement.getSort() > Type.DOUBLE) return null;
+        if (!PrimitiveConversions.isNumeric(original) || !PrimitiveConversions.isNumeric(replacement)) return null;
         String originalWrapper = wrapper(original);
         String replacementWrapper = wrapper(replacement);
         if (originalWrapper == null || replacementWrapper == null) return null;

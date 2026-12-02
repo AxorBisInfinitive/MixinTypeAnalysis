@@ -252,6 +252,32 @@ class TypedReturnMigrationTest {
     }
 
     @Test
+    void migratesCharacterContainerElementsWithPrimitiveReturn() throws Exception {
+        var fixture = BytecodeFixtures.fixture("""
+                public static char value() { return 'A'; }
+                public static Object run() {
+                    java.util.List<Character> values = new java.util.ArrayList<>();
+                    values.add(value());
+                    return (Character) values.get(0);
+                }
+                """, """
+                @TypedOverwrite(method = "value()C")
+                public static long value() { return 4294967294L; }
+                """);
+
+        var output = fixture.transform();
+
+        BytecodeFixtures.verify(output);
+        Object result = BytecodeFixtures.loader(output).loadClass("sample.Subject").getMethod("run").invoke(null);
+        assertInstanceOf(Long.class, result);
+        assertEquals(4294967294L, result);
+        var subject = ClassFiles.read(output.get("sample/Subject"));
+        var run = ClassFiles.findMethod(subject, "run", "()Ljava/lang/Object;");
+        assertEquals("Ljava/util/List<Ljava/lang/Long;>;", run.localVariables.stream()
+                .filter(local -> local.name.equals("values")).findFirst().orElseThrow().signature);
+    }
+
+    @Test
     void propagatesWidenedReturnThroughLocalAndPrimitiveBoxing() throws Exception {
         var fixture = BytecodeFixtures.fixture("""
                 public static int value() { return 7; }

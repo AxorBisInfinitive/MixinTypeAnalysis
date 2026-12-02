@@ -86,6 +86,10 @@ public final class MethodFlow {
     public int instructionCount() { return instructions.length; }
     public AbstractInsnNode instruction(int index) { return instructions[index]; }
     public int indexOf(AbstractInsnNode instruction) { return indices.getOrDefault(instruction, -1); }
+    public AbstractInsnNode parameter(int slot) {
+        for (var entry : indices.entrySet()) if (entry.getValue() == -1 - slot) return entry.getKey();
+        return null;
+    }
     public Map<AbstractInsnNode, Integer> indices() { return indexSnapshot; }
     public boolean reachable(int index) { return frames != null && frames[index] != null; }
     public int localCount(int index) { return frames[index].getLocals(); }

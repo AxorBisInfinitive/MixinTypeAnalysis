@@ -85,7 +85,11 @@ public final class ParameterRewriteReader {
             for (int parameter = 0; parameter < oldParameters.length; parameter++) {
                 if (oldParameters[parameter].equals(newParameters[parameter])) continue;
                 changed = true;
-                if (!oldParameters[parameter].equals(Type.LONG_TYPE) || newParameters[parameter].getSort() != Type.OBJECT) {
+                boolean numericMigration = love.crysh.mixinta.bytecode.PrimitiveConversions.isNumeric(oldParameters[parameter])
+                        && love.crysh.mixinta.bytecode.PrimitiveConversions.isNumeric(newParameters[parameter]);
+                boolean referenceMigration = oldParameters[parameter].equals(Type.LONG_TYPE)
+                        && newParameters[parameter].getSort() == Type.OBJECT;
+                if (!numericMigration && !referenceMigration) {
                     diagnostics.add(new Diagnostic("PARAMETER_TYPE_NOT_IMPLEMENTED", source, -1, parameter,
                             oldParameters[parameter] + " -> " + newParameters[parameter]));
                 }
@@ -93,7 +97,10 @@ public final class ParameterRewriteReader {
             Type oldReturn = Type.getReturnType(original.desc);
             Type newReturn = Type.getReturnType(declaration.desc);
             boolean returnChanged = !oldReturn.equals(newReturn);
-            if (returnChanged && (!oldReturn.equals(Type.LONG_TYPE) || newReturn.getSort() != Type.OBJECT)) {
+            boolean numericReturn = love.crysh.mixinta.bytecode.PrimitiveConversions.isNumeric(oldReturn)
+                    && love.crysh.mixinta.bytecode.PrimitiveConversions.isNumeric(newReturn);
+            boolean referenceReturn = oldReturn.equals(Type.LONG_TYPE) && newReturn.getSort() == Type.OBJECT;
+            if (returnChanged && !numericReturn && !referenceReturn) {
                 diagnostics.add(problem("RETURN_TYPE_NOT_IMPLEMENTED", source, oldReturn + " -> " + newReturn));
             }
             if (!changed && !returnChanged) diagnostics.add(problem("EMPTY_PARAMETER_REWRITE", source, original.desc));
