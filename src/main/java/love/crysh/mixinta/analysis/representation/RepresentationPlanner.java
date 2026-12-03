@@ -6,7 +6,6 @@ import love.crysh.mixinta.analysis.container.ContainerSummary;
 import love.crysh.mixinta.analysis.container.JdkContainerSummaries;
 import love.crysh.mixinta.analysis.container.MethodContainerSummary;
 import love.crysh.mixinta.analysis.container.StorageReferences;
-import love.crysh.mixinta.analysis.container.StorageReferences;
 import love.crysh.mixinta.analysis.container.StorageSlot;
 import love.crysh.mixinta.analysis.declaration.GenericContainerSignatures;
 import love.crysh.mixinta.analysis.declaration.Migration;
@@ -16,7 +15,6 @@ import love.crysh.mixinta.analysis.flow.OriginValue;
 import love.crysh.mixinta.analysis.plan.PlanConflict;
 import love.crysh.mixinta.analysis.plan.RepresentationPlan;
 import love.crysh.mixinta.anno.TypeRule;
-import love.crysh.mixinta.bytecode.ClassFiles;
 import love.crysh.mixinta.bytecode.ClassHierarchy;
 import love.crysh.mixinta.model.InstructionLocation;
 import love.crysh.mixinta.model.MethodKey;
@@ -35,12 +33,10 @@ import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.MethodInsnNode;
-import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -79,8 +75,18 @@ final class RepresentationPlanner {
 
     RepresentationPlanner(List<RepresentationMigration> migrations, RepresentationInput input, ValidationResult validated,
             Map<MethodKey, Migration> targets, Map<String, ClassNode> classes, ClassHierarchy hierarchy, ElementFacts batch) {
+        this(migrations, input, validated.facts(), validated.rules(), targets, classes, hierarchy, batch);
+    }
+
+    RepresentationPlanner(List<RepresentationMigration> migrations, RepresentationInput input, PropagationResult propagated,
+            Map<MethodKey, Migration> targets, Map<String, ClassNode> classes, ClassHierarchy hierarchy, ElementFacts batch) {
+        this(migrations, input, propagated.facts(), propagated.rules(), targets, classes, hierarchy, batch);
+    }
+
+    private RepresentationPlanner(List<RepresentationMigration> migrations, RepresentationInput input, RepresentationFacts result,
+            Map<RuleUse, RepresentationRule> rules, Map<MethodKey, Migration> targets, Map<String, ClassNode> classes,
+            ClassHierarchy hierarchy, ElementFacts batch) {
         this.input = input;
-        var result = validated.facts();
         this.migrations = List.copyOf(migrations);
         migration = migrations.getFirst();
         this.targets = targets;
@@ -92,15 +98,26 @@ final class RepresentationPlanner {
         sites = input.sites();
         migrated = input.nodes(result.migrated());
         storages = result.storages();
-        selected = input.sourceRules(validated.rules());
-        rules = validated.rules();
+        selected = input.sourceRules(rules);
+        this.rules = rules;
         graph = result.graph();
         dependencies = result.dependencies();
     }
 
     RepresentationPlan plan() {
         flows.forEach(this::plan);
-        if (!storages.isEmpty() && (migration.returnContainer() || migration.returnValue())) {
+        planMethodMetadata();
+        return result();
+    }
+
+    RepresentationPlan metadata() {
+        flows.forEach(this::planLocalMetadata);
+        planMethodMetadata();
+        return result();
+    }
+
+    private void planMethodMetadata() {
+        if (!storages.isEmpty()) {
             for (ContainerFlow flow : flows) {
                 MethodContainerSummary summary = input.containers().summaries().get(flow.source().key());
                 if (summary == null) continue;
@@ -161,6 +178,9 @@ final class RepresentationPlanner {
                 }
             }
         }
+    }
+
+    private RepresentationPlan result() {
         return new RepresentationPlan(edits, arguments, locals, List.copyOf(bridges.values()), changes, dependencies,
                 methodSignatures, planningConflicts, signatureRewrites, stackEdits);
     }
@@ -266,6 +286,7 @@ final class RepresentationPlanner {
                                 && (parameters[parameter].getSort() == Type.OBJECT || parameters[parameter].getSort() == Type.ARRAY)) continue;
                         if ((parameters[parameter].getSort() == Type.OBJECT || parameters[parameter].getSort() == Type.ARRAY)
                                 && alreadyTypedReference(flow.source().argument(index, call, parameter), representation, hierarchy, sites)) continue;
+                        if (typedHelperArgument(call, parameters[parameter], representation, migration.rules(), classes, hierarchy)) continue;
                         if (compatibleWrite(site, call, parameter)) {
                             continue;
                         }
@@ -346,11 +367,11 @@ final class RepresentationPlanner {
     }
 
     private MethodKey accessibleHelper(MethodKey helper, AnalysisSite site, MigrationEvidence source) {
-        ClassNode owner = classes.get(helper.owner());
-        MethodNode method = ClassFiles.findMethod(owner, helper.name(), helper.descriptor());
-        if (helper.owner().equals(site.method().owner()) || (method.access & Opcodes.ACC_PUBLIC) != 0) {
-            return helper;
-        }
+        List<love.crysh.mixinta.diagnostic.Diagnostic> failures = new ArrayList<>();
+        RuleAccess access = new RuleAccess(site.method(), classes, failures);
+        MethodKey callable = access.callable(helper);
+        failures.forEach(failure -> planningConflicts.add(new PlanConflict(location(site), failure.code(), failure.message(), List.of(source))));
+        if (callable.equals(helper)) return helper;
         var existingBridge = bridges.get(helper);
         if (existingBridge != null) {
             bridges.put(helper, new RepresentationPlan.Bridge(existingBridge.method(), helper,
@@ -358,15 +379,8 @@ final class RepresentationPlanner {
             return existingBridge.method();
         }
         return bridges.computeIfAbsent(helper, key -> {
-            String name = "mixinta$rule$" + key.name() + "$" + owner.methods.indexOf(method);
-            Set<String> names = new HashSet<>();
-            owner.methods.forEach(existing -> names.add(existing.name));
-            bridges.values().stream().filter(bridge -> bridge.method().owner().equals(owner.name))
-                    .forEach(bridge -> names.add(bridge.method().name()));
-            while (names.contains(name)) name += "$";
-            MethodKey bridge = new MethodKey(owner.name, name, key.descriptor());
-            changes.add(PlanChange.of(bridge, -1, PlanAction.GENERATE_RULE_BRIDGE, migration.id(), key.toString()));
-            return new RepresentationPlan.Bridge(bridge, key, source);
+            changes.add(PlanChange.of(callable, -1, PlanAction.GENERATE_RULE_BRIDGE, migration.id(), key.toString()));
+            return new RepresentationPlan.Bridge(callable, key, source);
         }).method();
     }
 

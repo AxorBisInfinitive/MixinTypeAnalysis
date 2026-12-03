@@ -1,6 +1,7 @@
 package love.crysh.mixinta.analysis;
 
 import love.crysh.mixinta.analysis.plan.MethodBodyProjection;
+import love.crysh.mixinta.analysis.declaration.ParameterRewriteBinding;
 import love.crysh.mixinta.diagnostic.ContainerContext;
 import love.crysh.mixinta.diagnostic.DependencyStep;
 import love.crysh.mixinta.diagnostic.Diagnostic;
@@ -21,9 +22,27 @@ import java.util.stream.Stream;
 /** 批次分析保留投影编号，抛出诊断时统一恢复冻结方法体的位置和依赖证据。 */
 final class ProjectedDiagnostics {
     private final Map<MethodKey, MethodBodyProjection> projections;
+    private final Map<MethodKey, List<ParameterRewriteBinding.RecursiveOrigin>> recursiveOrigins;
+    private final Map<MethodKey, ParameterRewriteBinding> recursiveBindings;
 
     ProjectedDiagnostics(Map<MethodKey, MethodBodyProjection> projections) {
+        this(projections, List.of());
+    }
+
+    ProjectedDiagnostics(Map<MethodKey, MethodBodyProjection> projections, List<ParameterRewriteBinding> bindings) {
         this.projections = Map.copyOf(projections);
+        Map<MethodKey, List<ParameterRewriteBinding.RecursiveOrigin>> origins = new java.util.LinkedHashMap<>();
+        bindings.stream().filter(ParameterRewriteBinding::synthetic).forEach(binding -> {
+            origins.put(binding.original(), binding.recursiveOrigins());
+            origins.put(binding.implementation(), binding.recursiveOrigins());
+        });
+        this.recursiveOrigins = Map.copyOf(origins);
+        Map<MethodKey, ParameterRewriteBinding> sources = new java.util.LinkedHashMap<>();
+        bindings.stream().filter(binding -> !binding.recursiveEvidence().isEmpty()).forEach(binding -> {
+            sources.put(binding.original(), binding);
+            sources.put(binding.implementation(), binding);
+        });
+        recursiveBindings = Map.copyOf(sources);
     }
 
     void throwIfErrors(List<Diagnostic> diagnostics) {
@@ -31,6 +50,37 @@ final class ProjectedDiagnostics {
     }
 
     Diagnostic original(Diagnostic diagnostic) {
+        ParameterRewriteBinding binding = diagnostic.method() == null ? null : recursiveBindings.get(diagnostic.method());
+        if (binding != null) {
+            List<PropagationEdge> evidence = binding.recursiveEvidence().entrySet().stream()
+                    .sorted(Map.Entry.comparingByKey(java.util.Comparator.comparing(MethodKey::toString)))
+                    .flatMap(entry -> entry.getValue().stream()).distinct().toList();
+            List<MigrationRequirement> requirements = diagnostic.migrations();
+            if (requirements.isEmpty()) {
+                List<MigrationRequirement> inferred = new java.util.ArrayList<>();
+                org.objectweb.asm.Type[] original = org.objectweb.asm.Type.getArgumentTypes(binding.original().descriptor());
+                org.objectweb.asm.Type[] replacement = org.objectweb.asm.Type.getArgumentTypes(binding.implementation().descriptor());
+                for (int parameter = 0; parameter < original.length; parameter++) if (!original[parameter].equals(replacement[parameter])) {
+                    inferred.add(new MigrationRequirement(binding.declaration().toString(), binding.original(), parameter,
+                            replacement[parameter].getDescriptor(), evidence, List.of(), love.crysh.mixinta.model.MigrationKind.PARAMETER));
+                }
+                org.objectweb.asm.Type returned = org.objectweb.asm.Type.getReturnType(binding.implementation().descriptor());
+                if (!returned.equals(org.objectweb.asm.Type.getReturnType(binding.original().descriptor()))) {
+                    inferred.add(new MigrationRequirement(binding.declaration().toString(), binding.original(), -1,
+                            returned.getDescriptor(), evidence, List.of(), love.crysh.mixinta.model.MigrationKind.RETURN_VALUE));
+                }
+                requirements = inferred;
+            }
+            diagnostic = diagnostic.withMigrations(requirements.stream().map(requirement -> new MigrationRequirement(
+                    requirement.id(), requirement.target(), requirement.parameter(), requirement.representation(),
+                    Stream.concat(requirement.dependencies().stream(), evidence.stream()).distinct().toList(),
+                    requirement.anchors(), requirement.kind())).toList());
+        }
+        var origins = new java.util.LinkedHashSet<ParameterRewriteBinding.RecursiveOrigin>();
+        if (diagnostic.method() != null) origins.addAll(recursiveOrigins.getOrDefault(diagnostic.method(), List.of()));
+        if (diagnostic.target() != null) origins.addAll(recursiveOrigins.getOrDefault(diagnostic.target(), List.of()));
+        diagnostic.migrations().forEach(requirement -> origins.addAll(recursiveOrigins.getOrDefault(requirement.target(), List.of())));
+        if (!origins.isEmpty()) diagnostic = diagnostic.withFailureDetail(diagnostic.failureDetail() + " Recursive origins=" + origins);
         if (projections.isEmpty()) return diagnostic;
         MethodBodyProjection projection = diagnostic.method() == null ? null : projections.get(diagnostic.method());
         ProgramPoint location = projection != null && diagnostic.instruction() >= 0

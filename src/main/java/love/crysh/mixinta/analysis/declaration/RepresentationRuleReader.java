@@ -79,8 +79,16 @@ public final class RepresentationRuleReader {
         }
     }
 
-    /** 包含中间算法表示所需规则，规则集合仍按同一声明及最终目标绑定筛选。 */
-    public static List<RepresentationRule> readRewriteRules(ParameterRewriteBinding binding, MethodNode implementation,
+    /** 同一声明的表示规则与容器契约随合成绑定共同传播。 */
+    public record RewriteRules(List<RepresentationRule> rules, List<ContainerContract> containers) {
+        public RewriteRules {
+            rules = List.copyOf(rules);
+            containers = List.copyOf(containers);
+        }
+    }
+
+    /** 收集中间算法表示所需规则，按真实声明绑定和有效承载目标筛选。 */
+    public static RewriteRules readRewriteRules(ParameterRewriteBinding binding, MethodNode implementation,
             Map<String, ClassNode> mixins, ClassHierarchy hierarchy, Map<String, List<String>> effectiveTargets,
             List<Diagnostic> diagnostics) {
         Set<Type> types = new java.util.LinkedHashSet<>();
@@ -92,18 +100,22 @@ public final class RepresentationRuleReader {
             }
         }
         Set<RepresentationRule> rules = new java.util.LinkedHashSet<>();
+        Set<ContainerContract> containers = new java.util.LinkedHashSet<>();
+        Map<String, List<ContainerContract>> containerRules = new java.util.HashMap<>();
         for (Type type : types) {
             if (type.getSort() != Type.OBJECT) continue;
             try {
-                rules.addAll(selectLocalRules(binding.declaration().owner(), implementation, binding.original(),
+                RuleSelection selection = selectLocalRules(binding.declaration().owner(), implementation, binding.original(),
                         declarationKey(binding.declaration().owner(), implementation), type, mixins, hierarchy,
-                        effectiveTargets, diagnostics, new java.util.HashMap<>()).rules());
+                        effectiveTargets, diagnostics, containerRules);
+                rules.addAll(selection.rules());
+                containers.addAll(selection.containers());
             } catch (RuntimeException invalid) {
                 diagnostics.add(new Diagnostic("INVALID_REPRESENTATION_RULE", binding.original(), -1, -1,
                         invalid.getMessage()));
             }
         }
-        return List.copyOf(rules);
+        return new RewriteRules(List.copyOf(rules), List.copyOf(containers));
     }
 
     /** 规则合并到目标前保存声明位置生成的 id，使独立规则 Mixin 可以自动发现。 */
@@ -262,6 +274,20 @@ public final class RepresentationRuleReader {
                 || names.size() == 1 && names.getFirst().toString().replace('.', '/').equals(target));
     }
 
+    /** 规则绑定与承载类分别解析，跨类规则要求唯一有效承载目标。 */
+    static String rewriteRuleTarget(ClassNode mixin, Map<String, List<String>> effectiveTargets) {
+        if (effectiveTargets != null) {
+            List<String> targets = effectiveTargets.getOrDefault(mixin.name, List.of());
+            return targets.size() == 1 ? targets.getFirst() : null;
+        }
+        AnnotationNode annotation = ClassFiles.annotation(mixin.invisibleAnnotations, MixinAnnotations.MIXIN);
+        List<?> values = (List<?>) ClassFiles.value(annotation, "value", List.of());
+        List<?> names = (List<?>) ClassFiles.value(annotation, "targets", List.of());
+        if (values.size() + names.size() != 1) return null;
+        return values.isEmpty() ? names.getFirst().toString().replace('.', '/')
+                : ((Type) values.getFirst()).getInternalName();
+    }
+
     private static String declarationKey(String mixinOwner, MethodNode implementation) {
         return mixinOwner.replace('/', '.') + "." + implementation.name + implementation.desc;
     }
@@ -277,12 +303,13 @@ public final class RepresentationRuleReader {
         for (ClassNode ruleClass : mixins.values()) {
             boolean local = ruleClass.name.equals(mixinOwner)
                     && hasUniqueLocalBinding(ruleClass, implementation, target, representation);
-            String mergedOwner = target.owner();
+            boolean rewrite = ClassFiles.annotation(implementation.visibleAnnotations, MixinAnnotations.TYPED_REWRITE_PARAMETER) != null;
+            String mergedOwner = rewrite ? rewriteRuleTarget(ruleClass, effectiveTargets) : target.owner();
             List<RepresentationRule> matches = readRules(ruleClass, ruleClass.name, mergedOwner,
                     representation, hierarchy, declarationKey, local,
-                    ClassFiles.annotation(implementation.visibleAnnotations, MixinAnnotations.TYPED_REWRITE_PARAMETER) != null);
+                    rewrite);
             if (!matches.isEmpty()) {
-                if (!ruleTargets(ruleClass, ruleClass.name, target.owner(), effectiveTargets)) {
+                if (mergedOwner == null || !rewrite && !ruleTargets(ruleClass, ruleClass.name, target.owner(), effectiveTargets)) {
                     diagnostics.add(new Diagnostic("TYPED_OVERWRITE_RULE_TARGET_MISMATCH", target, -1, -1,
                             "Rule Mixin " + ruleClass.name + " does not target " + target.owner()));
                     continue;
@@ -447,28 +474,39 @@ public final class RepresentationRuleReader {
             List<Diagnostic> diagnostics) {
         List<RepresentationRule> rules = new ArrayList<>();
         for (var rule : migration.rules()) {
-            ClassNode owner = nodes.get(rule.mergedOwner() == null ? rule.helper().owner() : rule.mergedOwner());
-            List<MethodNode> matches = owner == null ? List.of() : owner.methods.stream().filter(method -> {
-                if (rule.mergedOwner() == null) {
-                    return method.name.equals(rule.helper().name()) && method.desc.equals(rule.helper().descriptor());
-                }
-                return ruleAnnotations(method).stream().anyMatch(annotation ->
-                        rule.id().equals(ClassFiles.value(annotation, "id", ""))
-                                && rule.version() == (int) ClassFiles.value(annotation, "version", 1))
-                        && method.desc.equals(rule.helper().descriptor());
-            }).toList();
-            if (matches.size() != 1 || (matches.getFirst().access & Opcodes.ACC_STATIC) == 0) {
+            MethodKey helper = RuleHelperResolver.resolve(rule.id(), rule.version(), rule.helper(), rule.mergedOwner(), nodes);
+            if (helper == null) {
                 diagnostics.add(new Diagnostic("RULE_HELPER_UNAVAILABLE", migration.target(), -1, migration.parameter(),
                         "Rule=" + rule.id() + " must resolve to one static helper after Mixin"));
                 continue;
             }
-            MethodNode helper = matches.getFirst();
-            rules.add(new RepresentationRule(rule.id(), rule.version(), rule.kind(), rule.source(),
-                    new MethodKey(owner.name, helper.name, helper.desc), rule.binding(), rule.parameter(), null));
+            RepresentationRule resolved = new RepresentationRule(rule.id(), rule.version(), rule.kind(), rule.source(),
+                    helper, rule.binding(), rule.parameter(), null);
+            if (rules.stream().noneMatch(resolved::sameOperation)) rules.add(resolved);
         }
         return new RepresentationMigration(migration.id(), migration.target(), migration.parameter(), migration.representation(),
                 migration.rulesOwner(), rules, migration.containers(), migration.originalSignature(),
                 migration.implementationSignature(), migration.implementationMethod(), migration.kind(), migration.originalType());
+    }
+
+    /** 合成声明直接使用求得的签名与根契约，参数和返回同时进入全局表示传播。 */
+    public static Migration synthetic(ParameterRewriteBinding binding, MethodNode original) {
+        List<ContainerContract> containers = binding.containers();
+        List<RepresentationMigration> result = new ArrayList<>();
+        Type[] before = Type.getArgumentTypes(binding.original().descriptor());
+        Type[] after = Type.getArgumentTypes(binding.implementation().descriptor());
+        String signature = GenericContainerSignatures.remapPrimitiveDescriptor(original.signature,
+                binding.original().descriptor(), binding.implementation().descriptor());
+        for (int parameter = -1; parameter < before.length; parameter++) {
+            Type oldType = parameter < 0 ? Type.getReturnType(binding.original().descriptor()) : before[parameter];
+            Type newType = parameter < 0 ? Type.getReturnType(binding.implementation().descriptor()) : after[parameter];
+            if (!oldType.equals(Type.LONG_TYPE) || newType.getSort() != Type.OBJECT) continue;
+            result.add(new RepresentationMigration(binding.original() + " recursive " + parameter,
+                    binding.original(), parameter, newType, binding.declaration().owner(), binding.representationRules(),
+                    containers, original.signature, signature, binding.implementation(),
+                    parameter < 0 ? MigrationKind.RETURN_VALUE : MigrationKind.PARAMETER, oldType));
+        }
+        return new Migration(binding.original(), binding.implementation(), binding.access(), result);
     }
 
     private static String enumValue(AnnotationNode annotation, String name, String fallback) {

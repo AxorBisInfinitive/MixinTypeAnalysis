@@ -184,6 +184,7 @@ public final class RepresentationPlanApplier {
                 helper.descriptor(), (owner.access & Opcodes.ACC_INTERFACE) != 0));
         bridge.instructions.add(new InsnNode(Type.getReturnType(method.descriptor()).getOpcode(Opcodes.IRETURN)));
         bridge.maxLocals = slot;
+        bridge.maxStack = Math.max(slot, Type.getReturnType(method.descriptor()).getSize());
         owner.methods.add(bridge);
     }
 
@@ -242,8 +243,14 @@ public final class RepresentationPlanApplier {
                     }
                 }
                 Type actual = argument != null && argument.encoder() != null ? original[index] : current[index];
-                for (int opcode : PrimitiveConversions.opcodes(actual, replacement[index])) {
-                    conversion.add(new InsnNode(opcode));
+                if (PrimitiveConversions.isNumeric(actual) && PrimitiveConversions.isNumeric(replacement[index])) {
+                    for (int opcode : PrimitiveConversions.opcodes(actual, replacement[index])) {
+                        conversion.add(new InsnNode(opcode));
+                    }
+                } else if (!actual.equals(replacement[index])
+                        && (actual.getSort() != Type.OBJECT && actual.getSort() != Type.ARRAY
+                        || replacement[index].getSort() != Type.OBJECT && replacement[index].getSort() != Type.ARRAY)) {
+                    throw new IllegalStateException("Invalid planned argument adaptation " + actual + " -> " + replacement[index]);
                 }
             }
             method.instructions.insertBefore(invocation, conversion);

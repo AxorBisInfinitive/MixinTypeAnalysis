@@ -398,6 +398,45 @@ public final class GenericContainerSignatures {
         return writer.toString();
     }
 
+    /** 保留类型变量和引用泛型，仅同步方法描述符中变化的数值位置。 */
+    public static String remapPrimitiveDescriptor(String signature, String original, String replacement) {
+        if (signature == null) return null;
+        Type[] before = Type.getArgumentTypes(original);
+        Type[] after = Type.getArgumentTypes(replacement);
+        SignatureWriter writer = new SignatureWriter() {
+            private int parameter;
+
+            @Override
+            public SignatureVisitor visitParameterType() {
+                SignatureVisitor target = super.visitParameterType();
+                int position = parameter++;
+                return primitiveSignature(target, before[position], after[position]);
+            }
+
+            @Override
+            public SignatureVisitor visitReturnType() {
+                return primitiveSignature(super.visitReturnType(), Type.getReturnType(original), Type.getReturnType(replacement));
+            }
+        };
+        new SignatureReader(signature).accept(writer);
+        return writer.toString();
+    }
+
+    private static SignatureVisitor primitiveSignature(SignatureVisitor visitor, Type original, Type replacement) {
+        if (original.equals(replacement)) return visitor;
+        return new SignatureVisitor(Opcodes.ASM9) {
+            @Override
+            public void visitBaseType(char descriptor) {
+                if (replacement.getSort() == Type.OBJECT) {
+                    visitor.visitClassType(replacement.getInternalName());
+                    visitor.visitEnd();
+                } else {
+                    visitor.visitBaseType(replacement.getDescriptor().charAt(0));
+                }
+            }
+        };
+    }
+
     public static List<ElementChange> methodChanges(String original, String updated) {
         if (original == null || updated == null || original.equals(updated)) return List.of();
         List<MethodElement> before = methodElements(original);

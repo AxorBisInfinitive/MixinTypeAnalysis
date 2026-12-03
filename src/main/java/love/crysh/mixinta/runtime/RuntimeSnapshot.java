@@ -19,6 +19,7 @@ final class RuntimeSnapshot {
     private final Set<MethodKey> introducedDefaultMethods;
     private final Map<MethodKey, MethodKey> identities;
     private final Map<String, GeneratedClassSources.Source> generatedSources;
+    private final boolean representationBatch;
 
     RuntimeSnapshot(Map<String, byte[]> beforeMixins, Map<String, byte[]> afterMixins,
             Map<String, byte[]> outputs, Set<String> modifiedClasses, Set<MethodKey> retiredMethods) {
@@ -42,6 +43,14 @@ final class RuntimeSnapshot {
             Map<String, byte[]> outputs, Set<String> modifiedClasses, Set<MethodKey> retiredMethods,
             Map<MethodKey, MethodKey> identities, Map<String, GeneratedClassSources.Source> generatedSources,
             Set<MethodKey> finalizedMethods, Set<MethodKey> introducedDefaultMethods) {
+        this(beforeMixins, afterMixins, outputs, modifiedClasses, retiredMethods, identities, generatedSources,
+                finalizedMethods, introducedDefaultMethods, false);
+    }
+
+    RuntimeSnapshot(Map<String, byte[]> beforeMixins, Map<String, byte[]> afterMixins,
+            Map<String, byte[]> outputs, Set<String> modifiedClasses, Set<MethodKey> retiredMethods,
+            Map<MethodKey, MethodKey> identities, Map<String, GeneratedClassSources.Source> generatedSources,
+            Set<MethodKey> finalizedMethods, Set<MethodKey> introducedDefaultMethods, boolean representationBatch) {
         Map<String, ClassSnapshot> inputs = new LinkedHashMap<>();
         beforeMixins.forEach((name, bytes) -> {
             byte[] before = generatedSources.containsKey(name) ? null : bytes.clone();
@@ -55,6 +64,7 @@ final class RuntimeSnapshot {
         this.introducedDefaultMethods = Set.copyOf(introducedDefaultMethods);
         this.identities = Map.copyOf(identities);
         this.generatedSources = Map.copyOf(generatedSources);
+        this.representationBatch = representationBatch;
         Map<String, byte[]> changes = new LinkedHashMap<>();
         for (String name : modifiedClasses) changes.put(name, java.util.Objects.requireNonNull(outputs.get(name), name).clone());
         this.outputs = Map.copyOf(changes);
@@ -79,6 +89,8 @@ final class RuntimeSnapshot {
     Set<MethodKey> retiredMethods() { return retiredMethods; }
     Set<MethodKey> finalizedMethods() { return finalizedMethods; }
     Set<MethodKey> introducedDefaultMethods() { return introducedDefaultMethods; }
+
+    boolean representationBatch() { return representationBatch; }
 
     Map<MethodKey, MethodKey> identities() { return identities; }
 

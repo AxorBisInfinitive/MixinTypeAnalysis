@@ -48,8 +48,16 @@ final class RepresentationDiagnostics {
     private final ElementFacts batch;
 
     RepresentationDiagnostics(RepresentationMigration migration, RepresentationInput input, ValidationResult result, ElementFacts facts) {
+        this(migration, input, result.facts(), result.issues(), facts);
+    }
+
+    RepresentationDiagnostics(RepresentationMigration migration, RepresentationInput input, PropagationResult result, ElementFacts facts) {
+        this(migration, input, result.facts(), result.issues(), facts);
+    }
+
+    private RepresentationDiagnostics(RepresentationMigration migration, RepresentationInput input,
+            RepresentationFacts analysis, List<RepresentationIssue> issues, ElementFacts facts) {
         work = input.work;
-        var analysis = result.facts();
         this.migration = migration;
         representation = migration.representation();
         containers = new ContainerRules(migration.containers());
@@ -58,7 +66,7 @@ final class RepresentationDiagnostics {
         graph = analysis.graph();
         storages = analysis.storages();
         dependencies = analysis.dependencies();
-        issues = result.issues();
+        this.issues = issues;
         batch = facts;
     }
 

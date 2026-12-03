@@ -1,6 +1,7 @@
 package love.crysh.mixinta.analysis.plan;
 
 import love.crysh.mixinta.analysis.declaration.MixinAnnotations;
+import love.crysh.mixinta.analysis.declaration.GenericContainerSignatures;
 import love.crysh.mixinta.analysis.declaration.ParameterRewriteBinding;
 import love.crysh.mixinta.bytecode.ClassFiles;
 import love.crysh.mixinta.diagnostic.Diagnostic;
@@ -89,9 +90,9 @@ public record ParameterRewritePlan(ParameterRewriteBinding binding, Map<Integer,
         ClassNode owner = classes.get(binding.original().owner());
         MethodNode target = owner == null ? null
                 : ClassFiles.findMethod(owner, binding.original().name(), binding.original().descriptor());
-        MethodNode placeholder = owner == null ? null
+        MethodNode placeholder = owner == null || binding.synthetic() ? null
                 : ClassFiles.findMethod(owner, binding.implementation().name(), binding.implementation().descriptor());
-        if (target == null || placeholder == null || target.instructions.size() != instructionCount) {
+        if (target == null || !binding.synthetic() && placeholder == null || target.instructions.size() != instructionCount) {
             diagnostics.add(new Diagnostic("PARAMETER_REWRITE_INPUT_CHANGED", binding.original(), -1, -1,
                     "Target body or signature placeholder changed after analysis"));
             return null;
@@ -181,6 +182,13 @@ public record ParameterRewritePlan(ParameterRewriteBinding binding, Map<Integer,
         } else {
             int addedTemporaries = primitiveOperations.stream()
                     .mapToInt(operation -> operation.stackTypes().stream().mapToInt(Type::getSize).sum()).sum();
+            for (var source : sourceInputs.entrySet()) {
+                MethodInsnNode call = (MethodInsnNode) instructions[source.getKey()];
+                addedTemporaries += source.getValue().stream().mapToInt(Type::getSize).sum()
+                        + (call.getOpcode() == Opcodes.INVOKESTATIC ? 0 : 1);
+            }
+            addedTemporaries += operations.stackEdits().stream().filter(edit -> !edit.outputOrder().isEmpty())
+                    .mapToInt(edit -> edit.inputTypes().stream().mapToInt(Type::getSize).sum()).sum();
             Map<InstructionLocation, List<RepresentationPlan.Argument>> groupedArguments = operations.arguments().stream()
                     .collect(java.util.stream.Collectors.groupingBy(RepresentationPlan.Argument::location));
             for (List<RepresentationPlan.Argument> group : groupedArguments.values()) {
@@ -236,7 +244,8 @@ public record ParameterRewritePlan(ParameterRewriteBinding binding, Map<Integer,
         for (AbstractInsnNode instruction : instructions) {
             if (instruction instanceof FrameNode) target.instructions.remove(instruction);
         }
-        AnnotationNode declaration = ClassFiles.annotation(placeholder.visibleAnnotations, MixinAnnotations.TYPED_REWRITE_PARAMETER);
+        AnnotationNode declaration = placeholder == null ? null
+                : ClassFiles.annotation(placeholder.visibleAnnotations, MixinAnnotations.TYPED_REWRITE_PARAMETER);
         if (declaration != null) {
             if (target.visibleAnnotations == null) target.visibleAnnotations = new ArrayList<>();
             target.visibleAnnotations.removeIf(annotation -> annotation.desc.equals(declaration.desc));
@@ -245,8 +254,16 @@ public record ParameterRewritePlan(ParameterRewriteBinding binding, Map<Integer,
             target.visibleAnnotations.add(copy);
         }
         target.desc = binding.implementation().descriptor();
-        target.signature = placeholder.signature;
-        owner.methods.remove(placeholder);
+        String plannedSignature = target.signature;
+        target.signature = placeholder == null
+                ? GenericContainerSignatures.remapPrimitiveDescriptor(target.signature,
+                        binding.original().descriptor(), binding.implementation().descriptor())
+                : placeholder.signature;
+        if (operations.methodSignatures().stream().anyMatch(signature -> signature.method().equals(binding.original()))) {
+            target.signature = GenericContainerSignatures.remapPrimitiveDescriptor(plannedSignature,
+                    binding.original().descriptor(), binding.implementation().descriptor());
+        }
+        if (placeholder != null) owner.methods.remove(placeholder);
         target.maxStack = Math.max(target.maxStack, 2);
         if (target.maxLocals > 65535 || target.maxLocals != requiredLocals) {
             diagnostics.add(new Diagnostic("PARAMETER_REWRITE_LAYOUT_CHANGED", binding.original(), -1, -1,

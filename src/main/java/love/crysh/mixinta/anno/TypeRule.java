@@ -11,7 +11,7 @@ import java.lang.annotation.Target;
  * ENCODE 将新表示转换为 long，作者须保证其纯度及与原编码的对应关系。
  * READ 接收并返回新表示，承担原拆箱的空值检查及相关异常契约。
  * ALGORITHM 辅助方法实现 TypedRewriteParameter 的 typed 操作替换。
- * 辅助方法可以是 private static，Mixin 合并后由目标类内部调用。
+ * 辅助方法可以是 private static，跨类调用经访问验证与必要的桥接后执行。
  */
 @Target(ElementType.METHOD)
 @Retention(RetentionPolicy.RUNTIME)

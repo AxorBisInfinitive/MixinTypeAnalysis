@@ -44,7 +44,8 @@ import java.util.Set;
 /** 将扩宽返回值的装箱位置关联到接收它们的容器通道。 */
 public final class PrimitiveReturnContainerPlanner {
     private record ElementType(Type original, Type replacement) { }
-    private record Seed(ReturnSite site, int boxingInstruction, ElementType elementType, MigrationEvidence evidence) { }
+    private record Seed(MethodKey caller, int boxingInstruction, ElementType elementType, MigrationEvidence evidence) { }
+    public record ValueSeed(MethodKey caller, int boxingInstruction, Type original, Type replacement, MigrationEvidence evidence) { }
     private record GenericPosition(String owner, int argument, List<Integer> path) { }
     private record SignatureChange(String signature, List<SignatureRewrite> rewrites) { }
 
@@ -57,47 +58,30 @@ public final class PrimitiveReturnContainerPlanner {
     private PrimitiveReturnContainerPlanner() { }
 
     public static Result plan(ContainerAnalysis containers, List<ReturnSite> returns, ClassHierarchy hierarchy) {
-        Map<StorageSlot, List<Seed>> selected = new LinkedHashMap<>();
+        List<ValueSeed> values = new ArrayList<>();
+        for (ReturnSite site : returns) {
+            ElementType type = elementType(site.migration());
+            if (type == null) continue;
+            for (int boxing : site.boxingCalls()) {
+                values.add(new ValueSeed(site.caller(), boxing, primitive(type.original()), primitive(type.replacement()),
+                        new MigrationEvidence("primitive-return:" + site.migration().original(), site.migration().original(), -1,
+                                type.replacement().getDescriptor(), List.of(), List.of(new ProgramPoint(site.caller(), boxing, "boxing")))));
+            }
+        }
+        return planValues(containers, values, hierarchy, Set.of());
+    }
+
+    static Result planValues(ContainerAnalysis containers, List<ValueSeed> values, ClassHierarchy hierarchy, Set<MethodKey> rewrittenBodies) {
         List<Diagnostic> diagnostics = new ArrayList<>();
         if (containers.callGraph() == null && !containers.failures().isEmpty()) {
             ContainerAnalysis.Failure failure = containers.failures().getFirst();
-            if (returns.stream().anyMatch(site -> !site.boxingCalls().isEmpty())) {
+            if (!values.isEmpty()) {
                 diagnostics.add(new Diagnostic("UNRESOLVED_PRIMITIVE_RETURN_CONTAINER", failure.flow().source().key(),
                         -1, -1, "Container propagation could not be analyzed because method dataflow failed: "
                                 + failure.message()));
             }
         }
-        for (ReturnSite site : returns) {
-            if (site.boxingCalls().isEmpty()) continue;
-            ElementType elementType = elementType(site.migration());
-            if (elementType == null) continue;
-            ContainerFlow flow = containers.flows().stream().filter(candidate -> candidate.source().key().equals(site.caller()))
-                    .findFirst().orElse(null);
-            if (flow == null) continue;
-            for (int boxingIndex : site.boxingCalls()) {
-                AbstractInsnNode boxing = flow.source().instruction(boxingIndex);
-                for (ContainerAccess access : containers.accesses()) {
-                    if (access.flow() != flow || access.summary() == null || !writes(access.summary())) continue;
-                    for (int channel : writtenChannels(access.summary(), flow, access.instruction(), boxing)) {
-                        for (ContainerReference reference : access.receivers().references()) {
-                            StorageSlot slot = reference.slot(channel);
-                            ProgramPoint point = flow.source().point(boxingIndex);
-                            String id = "primitive-return:" + site.migration().original();
-                            MigrationEvidence evidence = new MigrationEvidence(id, site.migration().original(), -1,
-                                    elementType.replacement().getDescriptor(), List.of(), List.of(point));
-                            selected.computeIfAbsent(slot, ignored -> new ArrayList<>())
-                                    .add(new Seed(site, boxingIndex, elementType, evidence));
-                        }
-                    }
-                    if ((!access.receivers().unknownOrigins().isEmpty() || access.receivers().references().isEmpty())
-                            && hasWrittenValue(flow, access, boxing)) {
-                        diagnostics.add(new Diagnostic("UNRESOLVED_PRIMITIVE_RETURN_CONTAINER", site.caller(),
-                                access.instruction(), -1, "The migrated boxed value is written through a container reference "
-                                        + "with unresolved possible origins"));
-                    }
-                }
-            }
-        }
+        Map<StorageSlot, List<Seed>> selected = select(containers, values, diagnostics);
         if (selected.isEmpty()) return new Result(emptyPlan(), diagnostics);
 
         Map<StorageSlot, List<Seed>> compatible = new LinkedHashMap<>();
@@ -106,7 +90,7 @@ public final class PrimitiveReturnContainerPlanner {
             List<Type> replacements = seeds.stream().map(seed -> seed.elementType().replacement()).distinct().toList();
             if (replacements.size() != 1) {
                 Seed seed = seeds.getFirst();
-                diagnostics.add(new Diagnostic("PRIMITIVE_RETURN_CONTAINER_WRITE_CONFLICT", seed.site().caller(),
+                diagnostics.add(new Diagnostic("PRIMITIVE_RETURN_CONTAINER_WRITE_CONFLICT", seed.caller(),
                         seed.boxingInstruction(), entry.getKey().channel(), "One container element channel has incompatible widened wrapper types " + replacements));
             } else {
                 compatible.put(entry.getKey(), seeds);
@@ -116,7 +100,7 @@ public final class PrimitiveReturnContainerPlanner {
         for (var entry : compatible.entrySet()) {
             if (containers.effects().state(entry.getKey().storage()) != ContainerEffects.EscapeState.LOCAL) {
                 Seed seed = entry.getValue().getFirst();
-                diagnostics.add(new Diagnostic("UNRESOLVED_PRIMITIVE_RETURN_CONTAINER", seed.site().caller(),
+                diagnostics.add(new Diagnostic("UNRESOLVED_PRIMITIVE_RETURN_CONTAINER", seed.caller(),
                         seed.boxingInstruction(), entry.getKey().channel(), "Selected container storage crosses an unresolved external access boundary"));
             }
         }
@@ -167,9 +151,64 @@ public final class PrimitiveReturnContainerPlanner {
             planMethodSignature(flow, containers, compatible, hierarchy, methodSignatures, rewrites, diagnostics);
         }
 
-        List<RepresentationPlan.Edit> edits = readEdits(containers, compatible, diagnostics);
+        List<RepresentationPlan.Edit> edits = readEdits(containers, compatible, diagnostics, rewrittenBodies);
         return new Result(new RepresentationPlan(edits, List.of(), locals, List.of(), List.of(), List.of(),
                 methodSignatures, List.of(), rewrites), diagnostics);
+    }
+
+    static Map<InstructionLocation, Type> inferValues(ContainerAnalysis containers, List<ValueSeed> values) {
+        Map<InstructionLocation, Type> result = new LinkedHashMap<>();
+        Map<StorageSlot, List<Seed>> selected = select(containers, values, new ArrayList<>());
+        for (ContainerAccess access : containers.accesses()) {
+            if (access.summary() == null || !access.summary().readsElement()) continue;
+            List<Type> types = access.receivers().slots(access.summary().channel()).stream()
+                    .flatMap(slot -> selected.getOrDefault(slot, List.of()).stream())
+                    .map(seed -> seed.elementType().replacement()).distinct().toList();
+            if (types.size() != 1) continue;
+            Type wrapper = types.getFirst();
+            MethodKey method = access.flow().source().key();
+            AbstractInsnNode read = access.flow().source().instruction(access.instruction());
+            result.put(new InstructionLocation(method, access.instruction()), wrapper);
+            for (int index = 0; index < access.flow().source().instructionCount(); index++) {
+                if (access.flow().source().instruction(index) instanceof MethodInsnNode call && call.getOpcode() != Opcodes.INVOKESTATIC
+                        && call.name.endsWith("Value") && Type.getArgumentTypes(call.desc).length == 0
+                        && access.flow().source().receiver(index, call).origins().contains(read)
+                        && call.owner.startsWith("java/lang/")) {
+                    result.put(new InstructionLocation(method, index), primitive(wrapper));
+                }
+            }
+        }
+        return Map.copyOf(result);
+    }
+
+    private static Map<StorageSlot, List<Seed>> select(ContainerAnalysis containers, List<ValueSeed> values, List<Diagnostic> diagnostics) {
+        Map<StorageSlot, List<Seed>> selected = new LinkedHashMap<>();
+        for (ValueSeed value : values) {
+            ElementType elementType = new ElementType(Type.getObjectType(wrapper(value.original())), Type.getObjectType(wrapper(value.replacement())));
+            ContainerFlow flow = containers.flows().stream().filter(candidate -> candidate.source().key().equals(value.caller()))
+                    .findFirst().orElse(null);
+            if (flow == null) continue;
+            int boxingIndex = value.boxingInstruction();
+            AbstractInsnNode boxing = flow.source().instruction(boxingIndex);
+            for (ContainerAccess access : containers.accesses()) {
+                if (access.flow() != flow || access.summary() == null || !writes(access.summary())) continue;
+                for (int channel : writtenChannels(access.summary(), flow, access.instruction(), boxing)) {
+                    for (ContainerReference reference : access.receivers().references()) {
+                        StorageSlot slot = reference.slot(channel);
+                        MigrationEvidence evidence = value.evidence();
+                        selected.computeIfAbsent(slot, ignored -> new ArrayList<>())
+                                .add(new Seed(value.caller(), boxingIndex, elementType, evidence));
+                    }
+                }
+                if ((!access.receivers().unknownOrigins().isEmpty() || access.receivers().references().isEmpty())
+                        && hasWrittenValue(flow, access, boxing)) {
+                    diagnostics.add(new Diagnostic("UNRESOLVED_PRIMITIVE_RETURN_CONTAINER", value.caller(),
+                            access.instruction(), -1, "The migrated boxed value is written through a container reference "
+                                    + "with unresolved possible origins"));
+                }
+            }
+        }
+        return selected;
     }
 
     private static void planMethodSignature(ContainerFlow flow, ContainerAnalysis containers,
@@ -264,7 +303,7 @@ public final class PrimitiveReturnContainerPlanner {
         return new ElementType(Type.getObjectType(originalWrapper), Type.getObjectType(replacementWrapper));
     }
 
-    private static String wrapper(Type primitive) {
+    static String wrapper(Type primitive) {
         return switch (primitive.getSort()) {
             case Type.BYTE -> "java/lang/Byte";
             case Type.SHORT -> "java/lang/Short";
@@ -277,7 +316,7 @@ public final class PrimitiveReturnContainerPlanner {
         };
     }
 
-    private static Type primitive(Type wrapper) {
+    static Type primitive(Type wrapper) {
         return switch (wrapper.getInternalName()) {
             case "java/lang/Byte" -> Type.BYTE_TYPE;
             case "java/lang/Short" -> Type.SHORT_TYPE;
@@ -406,7 +445,7 @@ public final class PrimitiveReturnContainerPlanner {
                     Seed seed = entry.getValue().getFirst();
                     String message = actual == null ? "A write to the selected element channel has an unresolved value type"
                             : "A write to the selected element channel has incompatible type " + actual;
-                    diagnostics.add(new Diagnostic("PRIMITIVE_RETURN_CONTAINER_WRITE_CONFLICT", seed.site().caller(),
+                    diagnostics.add(new Diagnostic("PRIMITIVE_RETURN_CONTAINER_WRITE_CONFLICT", seed.caller(),
                             access.instruction(), entry.getKey().channel(), message + " at " + access.flow().source().key()));
                 }
             }
@@ -419,7 +458,7 @@ public final class PrimitiveReturnContainerPlanner {
 
     private static boolean selectedValue(ContainerFlow flow, love.crysh.mixinta.analysis.flow.OriginValue value, List<Seed> seeds) {
         if (value.origins().isEmpty()) return false;
-        Set<AbstractInsnNode> producers = seeds.stream().filter(seed -> seed.site().caller().equals(flow.source().key()))
+        Set<AbstractInsnNode> producers = seeds.stream().filter(seed -> seed.caller().equals(flow.source().key()))
                 .map(seed -> flow.source().instruction(seed.boxingInstruction()))
                 .collect(java.util.stream.Collectors.toSet());
         return !producers.isEmpty() && value.origins().stream().allMatch(producers::contains);
@@ -513,7 +552,7 @@ public final class PrimitiveReturnContainerPlanner {
     }
 
     private static List<RepresentationPlan.Edit> readEdits(ContainerAnalysis containers,
-            Map<StorageSlot, List<Seed>> selected, List<Diagnostic> diagnostics) {
+            Map<StorageSlot, List<Seed>> selected, List<Diagnostic> diagnostics, Set<MethodKey> rewrittenBodies) {
         List<RepresentationPlan.Edit> edits = new ArrayList<>();
         for (ContainerAccess access : containers.accesses()) {
             ContainerSummary summary = access.summary();
@@ -543,7 +582,7 @@ public final class PrimitiveReturnContainerPlanner {
                     String originalUnbox = unboxMethod(originalPrimitive);
                     String replacementUnbox = unboxMethod(replacementPrimitive);
                     if (!call.name.equals(originalUnbox) || !call.desc.equals("()" + originalPrimitive.getDescriptor())) {
-                        diagnostics.add(new Diagnostic("PRIMITIVE_RETURN_CONTAINER_READ_UNSUPPORTED", seed.site().caller(), index,
+                        diagnostics.add(new Diagnostic("PRIMITIVE_RETURN_CONTAINER_READ_UNSUPPORTED", seed.caller(), index,
                                 summary.channel(), "Container read invokes old wrapper method " + call.name + call.desc
                                         + " at " + method));
                         continue;
@@ -554,8 +593,8 @@ public final class PrimitiveReturnContainerPlanner {
                             .filter(consumer -> access.flow().source().instruction(consumer).getOpcode() >= Opcodes.I2L
                                     && access.flow().source().instruction(consumer).getOpcode() <= Opcodes.DCMPG)
                             .map(consumer -> access.flow().source().instruction(consumer).getOpcode()).boxed().toList();
-                    if (!conversions.equals(directConsumers)) {
-                        diagnostics.add(new Diagnostic("PRIMITIVE_RETURN_CONTAINER_READ_UNSUPPORTED", seed.site().caller(), index,
+                    if (!rewrittenBodies.contains(method) && !conversions.equals(directConsumers)) {
+                        diagnostics.add(new Diagnostic("PRIMITIVE_RETURN_CONTAINER_READ_UNSUPPORTED", seed.caller(), index,
                                 summary.channel(), "Container unboxing result has consumers incompatible with " + replacementPrimitive
                                         + " at " + method));
                         continue;
@@ -565,7 +604,7 @@ public final class PrimitiveReturnContainerPlanner {
                             new MethodKey(seed.elementType().replacement().getInternalName(), replacementUnbox,
                                     "()" + replacementPrimitive.getDescriptor()), replacementPrimitive, null, -1,
                             null, evidence(seeds)));
-                    if (!conversions.isEmpty()) {
+                    if (!rewrittenBodies.contains(method) && !conversions.isEmpty()) {
                         for (int consumer = 0; consumer < access.flow().source().instructionCount(); consumer++) {
                             AbstractInsnNode conversion = access.flow().source().instruction(consumer);
                             if (conversion.getOpcode() == conversions.getFirst()

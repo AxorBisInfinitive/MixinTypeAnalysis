@@ -66,7 +66,6 @@ public final class TypedOverwriteRuntime {
     private static volatile Failure failure;
     private static volatile Phase phase = Phase.NEW;
     private static volatile PreparedOverwrites prepared;
-    private static boolean representationBatch;
     private static Set<String> declarationTargets = Set.of();
     private static Map<String, byte[]> analysisInputs = Map.of();
     private static Map<String, GeneratedClassSources.Source> generatedSources = Map.of();
@@ -473,7 +472,6 @@ public final class TypedOverwriteRuntime {
             prepared = new TypedOverwriteAnalyzer((ClassByteSource) TypedOverwriteRuntime::readDependency)
                     .prepareRuntime(ORIGINALS, bindings.mixins(), bindings.targets(), DISCOVERY::remap);
             DISCOVERY.seal(prepared.mixins(), bindings);
-            representationBatch = prepared.hasRepresentationMigrations();
             logFine("MixinTA declarations prepared");
         } finally {
             declarationNanos += System.nanoTime() - started;
@@ -507,7 +505,7 @@ public final class TypedOverwriteRuntime {
             prepared.bindings().forEach(binding -> identities.put(binding.staged(), binding.replacement()));
             RuntimeSnapshot snapshot = new RuntimeSnapshot(ORIGINALS, snapshots, transformed,
                     plan.modifiedClasses(), plan.retiredMethods(), identities, generatedSources, prepared.finalizedMethods(),
-                    prepared.introducedDefaultMethods());
+                    prepared.introducedDefaultMethods(), plan.hasRepresentationMigrations());
             refreshExisting();
             for (String name : snapshot.modifiedClasses()) {
                 if (EXISTING.containsKey(name)) throw fail("EARLY_MODIFIED_CLASS", name);
@@ -810,7 +808,7 @@ public final class TypedOverwriteRuntime {
             checkDefinition(name, loader,
                     arguments.length > 2 && arguments[2] instanceof java.security.ProtectionDomain domain ? domain : null);
             if (!PARTICIPANTS.contains(name)) {
-                if (!representationBatch) {
+                if (!snapshot.representationBatch()) {
                     byte[] normalized = GeneratedClassSources.normalize(snapshot, name, bytes,
                             (IMixinTransformer) batchTransformer, TypedOverwriteRuntime::readDependency);
                     checkBoundary(snapshot, name, normalized);
@@ -852,7 +850,7 @@ public final class TypedOverwriteRuntime {
     private static void checkBoundary(RuntimeSnapshot snapshot, String name, byte[] bytes) {
         if (SUPPORT_CLASSES.contains(name)) return;
         RetiredMethodGuard.check(snapshot, name, bytes, TypedOverwriteRuntime::readDependency, TypedOverwriteRuntime::fail);
-        if (representationBatch) {
+        if (snapshot.representationBatch()) {
             throw fail("LATE_REPRESENTATION_BOUNDARY", name + " has no verified representation analysis input");
         }
     }

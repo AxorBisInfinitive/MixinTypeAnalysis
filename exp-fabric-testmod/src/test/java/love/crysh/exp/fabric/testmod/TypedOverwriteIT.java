@@ -41,6 +41,197 @@ class TypedOverwriteIT {
             """;
 
     @Test
+    void infersRecursiveNumericTargetsThroughRuntime() throws Exception {
+        Result result = launch(Map.of(
+                SUBJECT, """
+                        package love.crysh.exp;
+                        public final class Subject {
+                            public static Object run() { return display(1, 3); }
+                            private static Object display(int value, int count) {
+                                int result = accumulate(value, count);
+                                return Integer.valueOf(result);
+                            }
+                            private static int accumulate(int value, int count) {
+                                int result = value / 2;
+                                for (int index = 0; index < count; index++) {
+                                    if ((index & 1) == 0) result += 1;
+                                    else result += 2;
+                                }
+                                return result;
+                            }
+                        }
+                        """,
+                "love.crysh.exp.Main", """
+                        package love.crysh.exp;
+                        public final class Main {
+                            public static void main(String[] args) throws Exception {
+                                System.out.println("BUSINESS_EXECUTED");
+                                System.out.println("RESULT=" + Subject.run());
+                                System.out.println("HELPER_RETURN=" + Subject.class.getDeclaredMethod(
+                                        "accumulate", double.class, int.class).getReturnType().getName());
+                            }
+                        }
+                        """), Map.of("SubjectMixin", mixin("SubjectMixin", 1000, """
+                        @love.crysh.mixinta.anno.TypedRewriteParameter(method="display(II)Ljava/lang/Object;",
+                                remap=false, recursion=true)
+                        private static Object display(double value, int count) { return null; }
+                        """)), List.of());
+        result.success();
+        result.contains("RESULT=4.5", "HELPER_RETURN=double");
+    }
+
+    @Test
+    void infersRecursiveContainerBodiesAndEqualDescriptorConsumersThroughRuntime() throws Exception {
+        Result result = launch(Map.of(
+                "love.crysh.exp.BlockPos", "package love.crysh.exp; public record BlockPos(long value) { public long asLong() { return value; } }",
+                "love.crysh.exp.Worker", """
+                        package love.crysh.exp;
+                        public final class Worker {
+                            public static String observed;
+                            public static long keep(long value) {
+                                java.util.List<Long> values = new java.util.ArrayList<>();
+                                values.add(value);
+                                consume(values);
+                                return values.get(0);
+                            }
+                            private static void consume(java.util.List<Long> values) {
+                                observed = Long.toString(values.get(0));
+                            }
+                        }
+                        """,
+                SUBJECT, """
+                        package love.crysh.exp;
+                        public final class Subject {
+                            public static long invoke() { return run(new BlockPos(29).asLong()); }
+                            private static long run(long value) { return Worker.keep(value); }
+                        }
+                        """,
+                "love.crysh.exp.Main", """
+                        package love.crysh.exp;
+                        public final class Main {
+                            public static void main(String[] args) throws Exception {
+                                System.out.println("BUSINESS_EXECUTED");
+                                System.out.println("RESULT=" + Subject.invoke());
+                                System.out.println("OBSERVED=" + Worker.observed);
+                                System.out.println("HELPER_RETURN=" + Worker.class.getDeclaredMethod(
+                                        "keep",BlockPos.class).getReturnType().getName());
+                                System.out.println("CONSUMER_GENERIC=" + Worker.class.getDeclaredMethod(
+                                        "consume",java.util.List.class).getGenericParameterTypes()[0].getTypeName());
+                            }
+                        }
+                        """), Map.of("SubjectMixin", mixin("SubjectMixin", 1000, """
+                        @love.crysh.mixinta.anno.TypedRewriteParameter(method="run(J)J",recursion=true,remap=false)
+                        private static love.crysh.exp.BlockPos run(love.crysh.exp.BlockPos value) { return null; }
+                        @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,method="love.crysh.exp.BlockPos.asLong()J")
+                        private static love.crysh.exp.BlockPos keep(love.crysh.exp.BlockPos value) { return value; }
+                        @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.READ)
+                        private static love.crysh.exp.BlockPos read(love.crysh.exp.BlockPos value) { return java.util.Objects.requireNonNull(value); }
+                        @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.ENCODE)
+                        private static long encode(love.crysh.exp.BlockPos value) { return value.value(); }
+                        """)), List.of());
+        result.success();
+        result.contains("RESULT=29", "OBSERVED=29", "HELPER_RETURN=love.crysh.exp.BlockPos",
+                "CONSUMER_GENERIC=java.util.List<love.crysh.exp.BlockPos>");
+    }
+
+    @Test
+    void infersReturnOnlyContainerDemandsThroughRuntime() throws Exception {
+        Result result = launch(Map.of(
+                "love.crysh.exp.BlockPos", "package love.crysh.exp; public record BlockPos(long value) { public long asLong() { return value; } }",
+                SUBJECT, """
+                        package love.crysh.exp;
+                        public final class Subject {
+                            public static long invoke() { return run(); }
+                            private static long run() {
+                                java.util.List<Long> values = new java.util.ArrayList<>();
+                                values.add(new BlockPos(37).asLong());
+                                return consume(values);
+                            }
+                            private static long consume(java.util.List<Long> values) { return values.get(0); }
+                        }
+                        """,
+                "love.crysh.exp.Main", """
+                        package love.crysh.exp;
+                        public final class Main {
+                            public static void main(String[] args) throws Exception {
+                                System.out.println("BUSINESS_EXECUTED");
+                                System.out.println("RESULT=" + Subject.invoke());
+                                System.out.println("HELPER_RETURN=" + Subject.class.getDeclaredMethod(
+                                        "consume",java.util.List.class).getReturnType().getName());
+                                System.out.println("CONSUMER_GENERIC=" + Subject.class.getDeclaredMethod(
+                                        "consume",java.util.List.class).getGenericParameterTypes()[0].getTypeName());
+                            }
+                        }
+                        """), Map.of("SubjectMixin", mixin("SubjectMixin", 1000, """
+                        @love.crysh.mixinta.anno.TypedRewriteParameter(method="run()J",recursion=true,remap=false)
+                        private static love.crysh.exp.BlockPos run() { return null; }
+                        @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,method="love.crysh.exp.BlockPos.asLong()J")
+                        private static love.crysh.exp.BlockPos keep(love.crysh.exp.BlockPos value) { return value; }
+                        @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.READ)
+                        private static love.crysh.exp.BlockPos read(love.crysh.exp.BlockPos value) { return java.util.Objects.requireNonNull(value); }
+                        @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.ENCODE)
+                        private static long encode(love.crysh.exp.BlockPos value) { return value.value(); }
+                        """)), List.of());
+        result.success();
+        result.contains("RESULT=37", "HELPER_RETURN=love.crysh.exp.BlockPos",
+                "CONSUMER_GENERIC=java.util.List<love.crysh.exp.BlockPos>");
+    }
+
+    @Test
+    void infersRecursiveMixedTargetsAndCrossMixinRulesThroughRuntime() throws Exception {
+        Result result = launch(Map.of(
+                "love.crysh.exp.BlockPos", "package love.crysh.exp; public record BlockPos(long value) { public long asLong() { return value; } }",
+                "love.crysh.exp.Rules", "package love.crysh.exp; public final class Rules { }",
+                "love.crysh.exp.Legacy", "package love.crysh.exp; public final class Legacy { public static long shift(long value,int delta) { return value + delta; } }",
+                "love.crysh.exp.Worker", """
+                        package love.crysh.exp;
+                        public final class Worker {
+                            public static long walk(long value,int delta,int count) {
+                                long result = value;
+                                for (int index=0; index<count; index++) result = Legacy.shift(result,delta);
+                                return result;
+                            }
+                        }
+                        """,
+                SUBJECT, """
+                        package love.crysh.exp;
+                        public final class Subject {
+                            public static long invoke() { return run(new BlockPos(7).asLong(),3,2); }
+                            private static long run(long value,int delta,int count) { return Worker.walk(value,delta/2,count); }
+                        }
+                        """,
+                "love.crysh.exp.Main", """
+                        package love.crysh.exp;
+                        public final class Main {
+                            public static void main(String[] args) throws Exception {
+                                System.out.println("BUSINESS_EXECUTED");
+                                System.out.println("RESULT=" + Subject.invoke());
+                                System.out.println("HELPER_RETURN=" + Worker.class.getDeclaredMethod(
+                                        "walk",BlockPos.class,double.class,int.class).getReturnType().getName());
+                            }
+                        }
+                        """), Map.of(
+                "SubjectMixin", mixin("SubjectMixin",1000,"""
+                        @love.crysh.mixinta.anno.TypedRewriteParameter(method="run(JII)J",recursion=true,remap=false)
+                        private static love.crysh.exp.BlockPos run(love.crysh.exp.BlockPos value,double delta,int count) { return null; }
+                        @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,method="love.crysh.exp.BlockPos.asLong()J")
+                        private static love.crysh.exp.BlockPos keep(love.crysh.exp.BlockPos value) { return value; }
+                        @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.ENCODE)
+                        private static long encode(love.crysh.exp.BlockPos value) { return value.value(); }
+                        """),
+                "RulesMixin", mixin("RulesMixin",1000,"""
+                        @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.ALGORITHM,
+                            migration="fixture.mixin.SubjectMixin.run(Llove/crysh/exp/BlockPos;DI)Llove/crysh/exp/BlockPos;",
+                            method="love.crysh.exp.Legacy.shift(JI)J")
+                        private static love.crysh.exp.BlockPos shift(love.crysh.exp.BlockPos value,double delta) {
+                            return new love.crysh.exp.BlockPos(value.value() + Math.round(delta));
+                        }
+                        """).replace("targets=\"" + SUBJECT + "\"", "targets=\"love.crysh.exp.Rules\"")), List.of());
+        result.success();
+        result.contains("RESULT=11", "HELPER_RETURN=love.crysh.exp.BlockPos");
+    }
+
+    @Test
     void rewritesAStaticConsumerInsideTheOriginalMethodWithFabric() throws Exception {
         Result result = launch(Map.of(
                 "love.crysh.exp.BlockPos", "package love.crysh.exp; public record BlockPos(long value) { public long asLong() { return value; } }",

@@ -31,6 +31,60 @@ class TypedOverwriteRuntimeTest {
     @TempDir Path directory;
 
     @Test
+    void rejectsLateReferencesToASyntheticRecursiveTargetAndRetainsFailure() throws Exception {
+        var migration = BytecodeFixtures.fixture("""
+                public static int run(int value) { return inner(value); }
+                public static int inner(int value) { return value / 2; }
+                """, """
+                @love.crysh.mixinta.anno.TypedRewriteParameter(method="run(I)I", remap=false, recursion=true)
+                public static double run(double value) { return 0d; }
+                """, Map.of("sample.Late", "package sample; public class Late { public static int run() { return Subject.inner(3); } }"));
+        byte[] late = migration.originals().remove("sample/Late");
+        var prepared = migration.prepare();
+        var physical = BytecodeFixtures.mergeForCoreTest(migration, prepared);
+        var plan = prepared.analyze(physical);
+        var output = plan.apply();
+        try (var fixture = new Fixture(directory)) {
+            fixture.set("result", new RuntimeSnapshot(migration.originals(), physical, output,
+                    plan.modifiedClasses(), plan.retiredMethods()));
+            fixture.set("completionReported", true);
+            fixture.set("batchEnvironment", null);
+            var failure = assertThrows(IllegalStateException.class, () -> publishDefinition("sample/Late", late));
+            assertTrue(failure.getCause().getMessage().contains("LATE_OLD_DESCRIPTOR"));
+            assertTrue(failure.getCause().getMessage().contains("sample/Subject.inner(I)I"));
+            fixture.verifyFailure(failure.getCause());
+        }
+    }
+
+    @Test
+    void usesPublishedRepresentationRequirementsForLateDefinitionsAndRetainsFailure() throws Exception {
+        var migration = BytecodeFixtures.fixture("public static void run(int value) { Worker.make(value); }", """
+                @love.crysh.mixinta.anno.TypedRewriteParameter(method="run(I)V",recursion=true,remap=false)
+                public static void run(double value) { }
+                @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.ALGORITHM,method="sample.Legacy.make(I)J")
+                private static Pos make(double value) { return new Pos(Math.round(value)); }
+                """, Map.of(
+                "sample.Pos", "package sample; public record Pos(long value) {}",
+                "sample.Legacy", "package sample; public class Legacy { public static long make(int value) { return value; } }",
+                "sample.Worker", "package sample; public class Worker { public static long make(int value) { return Legacy.make(value); } }"));
+        var prepared = migration.prepare();
+        assertFalse(prepared.hasRepresentationMigrations());
+        var physical = BytecodeFixtures.mergeForCoreTest(migration, prepared);
+        var plan = prepared.analyze(physical);
+        assertTrue(plan.hasRepresentationMigrations());
+        byte[] late = BytecodeFixtures.compile(Map.of("sample.Late", "package sample; public class Late { }")).get("sample/Late");
+        try (var fixture = new Fixture(directory)) {
+            fixture.set("result", new RuntimeSnapshot(migration.originals(), physical, plan.apply(),
+                    plan.modifiedClasses(), plan.retiredMethods(), Map.of(), Map.of(), Set.of(), Set.of(), plan.hasRepresentationMigrations()));
+            fixture.set("completionReported", true);
+            fixture.set("batchEnvironment", null);
+            var failure = assertThrows(IllegalStateException.class, () -> publishDefinition("sample/Late", late));
+            assertTrue(failure.getCause().getMessage().contains("LATE_REPRESENTATION_BOUNDARY"), failure.getMessage());
+            fixture.verifyFailure(failure.getCause());
+        }
+    }
+
+    @Test
     void rejectsLateFinalOverridesAndRetainsTheFirstFailure() throws Exception {
         var bytes = BytecodeFixtures.compile(Map.of(
                 "sample.Subject", "package sample; public class Subject {public int value(){return 1;}}",
@@ -42,7 +96,6 @@ class TypedOverwriteRuntimeTest {
             fixture.set("result", new RuntimeSnapshot(Map.of(subject.name, bytes.get(subject.name)),
                     Map.of(subject.name, bytes.get(subject.name)), Map.of(subject.name, love.crysh.mixinta.bytecode.ClassFiles.write(subject)),
                     Set.of(subject.name), Set.of(), Map.of(), Map.of(), Set.of(finalMethod)));
-            fixture.set("representationBatch", false);
             fixture.set("completionReported", true);
             fixture.set("batchEnvironment", null);
             var failure = assertThrows(IllegalStateException.class, () -> publishDefinition("child/Child", bytes.get("child/Child")));
@@ -58,7 +111,6 @@ class TypedOverwriteRuntimeTest {
             MethodKey temporary = new MethodKey("sample/Subject", "mixinta$overwrite$value", "()I");
             fixture.set("result", new RuntimeSnapshot(Map.of(), Map.of(), Map.of(), Set.of(), Set.of(),
                     Map.of(temporary, new MethodKey("sample/Subject", "value", "()I")), Map.of()));
-            fixture.set("representationBatch", false);
             fixture.set("completionReported", true);
             fixture.set("batchEnvironment", null);
             fixture.set("batchTransformer", java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),

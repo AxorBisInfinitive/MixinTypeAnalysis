@@ -59,7 +59,8 @@ public final class AlgorithmRuleReader {
                         continue;
                     }
                     if (!parsedMigration.equals(migration.declaration())) continue;
-                    if (!RepresentationRuleReader.ruleTargets(mixin, mixin.name, migration.original().owner(), effectiveTargets)) {
+                    String mergedOwner = RepresentationRuleReader.rewriteRuleTarget(mixin, effectiveTargets);
+                    if (mergedOwner == null) {
                         diagnostics.add(problem("ALGORITHM_RULE_TARGET_MISMATCH", migration.original(), mixin.name));
                         continue;
                     }
@@ -104,7 +105,7 @@ public final class AlgorithmRuleReader {
                         continue;
                     }
                     String id = (String) ClassFiles.value(annotation, "id", "");
-                    if (id.isEmpty() || !ids.add(id)) {
+                    if (id.isEmpty() || !ids.add(mixin.name + "." + id)) {
                         diagnostics.add(problem("DUPLICATE_ALGORITHM_RULE", migration.original(), id));
                         continue;
                     }
@@ -126,7 +127,7 @@ public final class AlgorithmRuleReader {
                         continue;
                     }
                     rules.add(new AlgorithmRule(id, version, resolved,
-                            new MethodKey(mixin.name, helper.name, helper.desc), declaredMigration));
+                            new MethodKey(mixin.name, helper.name, helper.desc), declaredMigration, mergedOwner));
                 }
             }
         }
@@ -134,7 +135,9 @@ public final class AlgorithmRuleReader {
     }
 
     private static boolean supportedChange(Type before, Type after) {
-        return before.equals(after) || before.equals(Type.LONG_TYPE) && after.getSort() == Type.OBJECT;
+        return before.equals(after) || before.equals(Type.LONG_TYPE) && after.getSort() == Type.OBJECT
+                || love.crysh.mixinta.bytecode.PrimitiveConversions.isNumeric(before)
+                && love.crysh.mixinta.bytecode.PrimitiveConversions.isNumeric(after);
     }
 
     /** 多声明时按 helper 签名中的表示选择唯一声明，中间表示无法唯一归属时须显式绑定。 */

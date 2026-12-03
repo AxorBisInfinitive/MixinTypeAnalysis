@@ -16,6 +16,7 @@ import love.crysh.mixinta.analysis.flow.OriginValue;
 import love.crysh.mixinta.anno.TypeRule;
 import love.crysh.mixinta.bytecode.ClassHierarchy;
 import love.crysh.mixinta.model.DependencyKind;
+import love.crysh.mixinta.model.InstructionLocation;
 import love.crysh.mixinta.model.MethodKey;
 import love.crysh.mixinta.model.ProgramPoint;
 import love.crysh.mixinta.model.PropagationEdge;
@@ -61,6 +62,7 @@ final class RepresentationSolver {
     private final Set<PropagationEdge> dependencies = new LinkedHashSet<>();
     private final Map<RuleUse, RepresentationRule> rules = new LinkedHashMap<>();
     private final RepresentationProblems problems = new RepresentationProblems(sites, migrated, graph, List.of());
+    private Map<InstructionLocation, Type> bodyTypes = Map.of();
 
     RepresentationSolver(List<RepresentationMigration> migrations, Map<MethodKey, Migration> targets, ClassHierarchy hierarchy) {
         this.migrations = List.copyOf(migrations);
@@ -70,6 +72,16 @@ final class RepresentationSolver {
     }
 
     PropagationResult solve(RepresentationInput input) {
+        return solve(input, Map.of());
+    }
+
+    PropagationResult solve(RepresentationInput input, Map<InstructionLocation, Type> bodyTypes) {
+        return solve(input, bodyTypes, Map.of());
+    }
+
+    PropagationResult solve(RepresentationInput input, Map<InstructionLocation, Type> bodyTypes,
+            Map<InstructionLocation, Type> demands) {
+        this.bodyTypes = Map.copyOf(bodyTypes);
         this.input = input;
         flows.addAll(input.flows());
         methodSummaries.putAll(input.containers().summaries());
@@ -79,7 +91,14 @@ final class RepresentationSolver {
         input.containers().failures().forEach(failure -> problems.problem("INVALID_PROPAGATION_INPUT", new AnalysisSite(failure.flow(), -1), failure.message()));
         if (callGraph == null) return result();
         dependencies.addAll(callGraph.dependencies());
+        for (var entry : sites.entrySet()) {
+            if (migration.representation().equals(bodyTypes.get(location(entry.getValue())))
+                    || migration.representation().equals(demands.get(location(entry.getValue())))) {
+                request(OriginValue.of(1, entry.getKey()), entry.getValue().point(), DependencyKind.SOURCE_RESULT);
+            }
+        }
         seedReturnContainers();
+        seedBodyParameters();
         seedTargets();
         seedReturnValues();
         int previous;
@@ -90,7 +109,7 @@ final class RepresentationSolver {
             propagateStorage();
             unifyLocalMerges();
         } while (!pending.isEmpty() || previous != requested.size() + storages.size());
-        if (migration.returnValue()) {
+        if (migration.returnValue() && bodyTypes.isEmpty() && demands.isEmpty()) {
             validateNonPrivateContainerParameters();
             for (MethodContainerSummary summary : methodSummaries.values()) {
                 if ((summary.access() & Opcodes.ACC_PRIVATE) != 0) continue;
@@ -137,6 +156,27 @@ final class RepresentationSolver {
                     request(site.flow().source().argument(site.index(), call, declaration.parameter()),
                             site.point("parameter=" + declaration.parameter()), DependencyKind.TARGET_ARGUMENT);
                 }
+            }
+        }
+    }
+
+    private void seedBodyParameters() {
+        for (RepresentationMigration declaration : migrations) {
+            if (!declaration.parameterMigration()) continue;
+            Migration target = targets.get(declaration.target());
+            if (target == null) continue;
+            for (ContainerFlow flow : flows) {
+                if (!flow.source().key().equals(target.implementation())) continue;
+                Type[] arguments = Type.getArgumentTypes(flow.source().method().desc);
+                int slot = (flow.source().method().access & Opcodes.ACC_STATIC) == 0 ? 1 : 0;
+                for (int parameter = 0; parameter < declaration.parameter(); parameter++) slot += arguments[parameter].getSize();
+                AbstractInsnNode origin = flow.source().parameter(slot);
+                if (origin == null) continue;
+                boolean written = containerUses.stream().anyMatch(use -> use.site().flow() == flow && use.summary() != null
+                        && use.summary().writesElement() && use.site().flow().source()
+                        .argument(use.site().index(), use.call(), use.summary().elementParameter()).origins().contains(origin));
+                if (written) request(OriginValue.of(1, origin), new AnalysisSite(flow, -1 - slot)
+                        .point("parameter=" + declaration.parameter()), DependencyKind.TARGET_ARGUMENT);
             }
         }
     }
@@ -271,6 +311,10 @@ final class RepresentationSolver {
         while (!pending.isEmpty()) {
             AbstractInsnNode origin = pending.removeFirst();
             AnalysisSite site = sites.get(origin);
+            if (migration.representation().equals(bodyTypes.get(location(site)))) {
+                migrated.add(origin);
+                continue;
+            }
             if (origin instanceof MethodInsnNode call) {
                 List<RepresentationRule> candidates = migration.rules().stream()
                         .filter(rule -> rule.kind() == TypeRule.Kind.SOURCE && is(call, rule.source())).toList();

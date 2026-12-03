@@ -2,13 +2,15 @@ package love.crysh.mixinta.analysis.representation;
 
 import love.crysh.mixinta.analysis.declaration.AlgorithmRule;
 import love.crysh.mixinta.analysis.declaration.Migration;
-import love.crysh.mixinta.analysis.declaration.MixinAnnotations;
 import love.crysh.mixinta.analysis.declaration.ParameterRewriteBinding;
 import love.crysh.mixinta.analysis.declaration.RepresentationRule;
+import love.crysh.mixinta.analysis.declaration.RuleHelperResolver;
 import love.crysh.mixinta.analysis.flow.MethodFlow;
 import love.crysh.mixinta.analysis.flow.OriginValue;
 import love.crysh.mixinta.analysis.plan.ParameterRewritePlan;
 import love.crysh.mixinta.analysis.plan.RepresentationPlan;
+import love.crysh.mixinta.analysis.plan.MethodBodyEdits;
+import love.crysh.mixinta.analysis.plan.ParameterRewritePlanner;
 import love.crysh.mixinta.anno.TypeRule;
 import love.crysh.mixinta.bytecode.ClassFiles;
 import love.crysh.mixinta.bytecode.ClassHierarchy;
@@ -28,7 +30,6 @@ import love.crysh.mixinta.model.PropagationEdge;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
-import org.objectweb.asm.tree.AnnotationNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
@@ -73,6 +74,9 @@ public final class MethodBodyRewriteAnalyzer {
     private final MethodFlow flow;
     private final ClassHierarchy hierarchy;
     private final List<Diagnostic> diagnostics;
+    private final Map<String, ClassNode> classes;
+    private final PrimitiveMethodBodyAnalyzer.SignatureFacts facts;
+    private final RuleAccess ruleAccess;
     private final Map<AbstractInsnNode, Set<Type>> domains = new IdentityHashMap<>();
     private final Set<AbstractInsnNode> touched = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
     private final Map<Integer, Type> parameterTypes = new HashMap<>();
@@ -82,27 +86,44 @@ public final class MethodBodyRewriteAnalyzer {
     private final Set<Diagnostic> issues = new LinkedHashSet<>();
 
     private MethodBodyRewriteAnalyzer(ParameterRewriteBinding binding, ClassNode owner, MethodNode method,
-            ClassHierarchy hierarchy, List<Diagnostic> diagnostics) {
+            ClassHierarchy hierarchy, List<Diagnostic> diagnostics, Map<String, ClassNode> classes,
+            PrimitiveMethodBodyAnalyzer.SignatureFacts facts) {
         this.binding = binding;
         this.owner = owner;
         this.method = method;
-        this.flow = new MethodFlow(owner.name, method);
+        this.flow = facts == null ? new MethodFlow(owner.name, method) : facts.flow();
         this.hierarchy = hierarchy;
         this.diagnostics = diagnostics;
+        this.classes = classes;
+        this.facts = facts;
+        this.ruleAccess = new RuleAccess(binding.original(), classes, diagnostics);
     }
 
     public static ParameterRewritePlan analyze(ParameterRewriteBinding binding, Map<String, ClassNode> classes,
             Map<MethodKey, Migration> migrations, InputSymbols symbols, ClassHierarchy hierarchy,
             List<Diagnostic> diagnostics) {
+        return analyze(binding, classes, migrations, symbols, hierarchy, diagnostics, null);
+    }
+
+    public static ParameterRewritePlan analyze(ParameterRewriteBinding binding, Map<String, ClassNode> classes,
+            Map<MethodKey, Migration> migrations, InputSymbols symbols, ClassHierarchy hierarchy,
+            List<Diagnostic> diagnostics, PrimitiveMethodBodyAnalyzer.SignatureFacts facts) {
+        MethodBodyEdits edits = collect(binding, classes, migrations, symbols, hierarchy, diagnostics, facts);
+        return edits == null ? null : ParameterRewritePlanner.build(binding, List.of(edits), classes, diagnostics, facts);
+    }
+
+    public static MethodBodyEdits collect(ParameterRewriteBinding binding, Map<String, ClassNode> classes,
+            Map<MethodKey, Migration> migrations, InputSymbols symbols, ClassHierarchy hierarchy,
+            List<Diagnostic> diagnostics, PrimitiveMethodBodyAnalyzer.SignatureFacts facts) {
         ClassNode owner = classes.get(binding.original().owner());
         MethodNode method = owner == null ? null : ClassFiles.findMethod(owner, binding.original().name(), binding.original().descriptor());
         MethodNode placeholder = owner == null ? null : ClassFiles.findMethod(owner, binding.implementation().name(), binding.implementation().descriptor());
-        if (method == null || placeholder == null) {
+        if (method == null || !binding.synthetic() && placeholder == null) {
             diagnostics.add(new Diagnostic("PARAMETER_REWRITE_TARGET_NOT_FOUND", binding.original(), -1, -1,
                     "Original body and signature placeholder must both survive Mixin"));
             return null;
         }
-        MethodBodyRewriteAnalyzer analyzer = new MethodBodyRewriteAnalyzer(binding, owner, method, hierarchy, diagnostics);
+        MethodBodyRewriteAnalyzer analyzer = new MethodBodyRewriteAnalyzer(binding, owner, method, hierarchy, diagnostics, classes, facts);
         if (analyzer.flow.failure() != null) {
             diagnostics.add(new Diagnostic("INVALID_PARAMETER_REWRITE_FLOW", binding.original(), -1, -1,
                     analyzer.flow.failure().getMessage()));
@@ -111,22 +132,30 @@ public final class MethodBodyRewriteAnalyzer {
         return analyzer.analyze(migrations, symbols);
     }
 
-    private ParameterRewritePlan analyze(Map<MethodKey, Migration> migrations, InputSymbols symbols) {
+    private MethodBodyEdits analyze(Map<MethodKey, Migration> migrations, InputSymbols symbols) {
         int start = diagnostics.size();
+        if (facts != null) facts.types().forEach((origin, type) -> {
+            domains.put(origin, new LinkedHashSet<>(Set.of(type)));
+            if (type.getSort() == Type.OBJECT && facts.migrated().contains(origin)) touched.add(origin);
+        });
         for (RepresentationRule rule : binding.representationRules()) {
-            MethodKey helper = resolveHelper(rule.id(), rule.version(), rule.helper());
-            if (helper != null) rules.add(new RepresentationRule(rule.id(), rule.version(), rule.kind(), rule.source(),
-                    helper, rule.binding(), rule.parameter(), null));
+            MethodKey helper = resolveHelper(rule.id(), rule.version(), rule.helper(), rule.mergedOwner());
+            if (helper != null) {
+                RepresentationRule resolved = new RepresentationRule(rule.id(), rule.version(), rule.kind(), rule.source(),
+                        helper, rule.binding(), rule.parameter(), null);
+                if (rules.stream().noneMatch(resolved::sameOperation)) rules.add(resolved);
+            }
         }
-        Map<String, MethodKey> helpers = new HashMap<>();
+        Map<AlgorithmRule, MethodKey> helpers = new HashMap<>();
         for (AlgorithmRule rule : binding.rules()) {
-            MethodKey helper = resolveHelper(rule.id(), rule.version(), rule.helperDeclaration());
-            if (helper != null) helpers.put(rule.id(), helper);
+            MethodKey helper = resolveHelper(rule.id(), rule.version(), rule.helperDeclaration(), rule.mergedOwner());
+            if (helper != null) helpers.put(rule, helper);
         }
         initializeParameters();
         validateMethodReferences(migrations, symbols);
         for (int index = 0; index < flow.instructionCount(); index++) {
             if (!flow.reachable(index) || !(flow.instruction(index) instanceof MethodInsnNode call)) continue;
+            if (containerIntrinsic(call)) continue;
             Operation operation = new Operation(index, call);
             operations.put(call, operation);
             MethodKey original = new MethodKey(call.owner, call.name, call.desc);
@@ -145,7 +174,7 @@ public final class MethodBodyRewriteAnalyzer {
             }
             for (AlgorithmRule rule : binding.rules()) {
                 if (call.getOpcode() != Opcodes.INVOKESTATIC || !rule.operation().equals(selected)) continue;
-                MethodKey helper = helpers.get(rule.id());
+                MethodKey helper = helpers.get(rule);
                 if (helper == null) continue;
                 operation.hasAlgorithm = true;
                 operation.choices.add(choice(helper, false));
@@ -162,9 +191,21 @@ public final class MethodBodyRewriteAnalyzer {
                 }
                 operation.choices.add(choice(original, true));
             }
+            if (facts != null && facts.calls().containsKey(index)) {
+                operation.choices.clear();
+                operation.choices.add(choice(facts.calls().get(index), false));
+                operation.hasAlgorithm = true;
+                operation.active = true;
+            }
             Set<Type> possible = new LinkedHashSet<>();
             operation.choices.forEach(candidate -> possible.add(candidate.result()));
-            domains.put(call, possible);
+            Type inferred = facts == null ? null : facts.types().get(call);
+            domains.put(call, inferred == null ? possible : new LinkedHashSet<>(Set.of(inferred)));
+            if (inferred != null && touched.contains(call) && Type.getReturnType(call.desc).getSort() == Type.OBJECT
+                    && !RepresentationQueries.isBox(call)) {
+                operation.choices.replaceAll(candidate -> candidate.original()
+                        ? new Choice(candidate.helper(), candidate.arguments(), inferred, candidate.source(), true) : candidate);
+            }
             if (operation.active && Type.getReturnType(call.desc).equals(Type.LONG_TYPE)) touched.add(call);
         }
         Type oldReturn = Type.getReturnType(method.desc);
@@ -183,9 +224,15 @@ public final class MethodBodyRewriteAnalyzer {
             solve(operation);
             unifyLocals();
         }
-        ParameterRewritePlan plan = plan();
+        MethodBodyEdits plan = plan();
         for (Diagnostic issue : issues) diagnostics.add(withEvidence(issue));
         return diagnostics.size() == start ? plan : null;
+    }
+
+    private boolean containerIntrinsic(MethodInsnNode call) {
+        return facts != null && touched.contains(call)
+                && facts.types().containsKey(call)
+                && (RepresentationQueries.isBox(call) || RepresentationQueries.isUnbox(call));
     }
 
     private Choice choice(MethodKey helper, boolean original) {
@@ -396,7 +443,7 @@ public final class MethodBodyRewriteAnalyzer {
             problem(matches.isEmpty() ? "MISSING_ENCODE_RULE" : "AMBIGUOUS_ENCODE_RULE", index, -1, type.toString());
             return null;
         }
-        return matches.getFirst().helper();
+        return ruleAccess.callable(matches.getFirst().helper());
     }
 
     private Type resolved(OriginValue value, int index) {
@@ -418,7 +465,7 @@ public final class MethodBodyRewriteAnalyzer {
         return Type.LONG_TYPE;
     }
 
-    private ParameterRewritePlan plan() {
+    private MethodBodyEdits plan() {
         Map<Integer, Type> locals = new LinkedHashMap<>();
         List<ParameterRewritePlan.LocalRange> localRanges = new ArrayList<>();
         Set<Integer> returns = new LinkedHashSet<>();
@@ -428,7 +475,23 @@ public final class MethodBodyRewriteAnalyzer {
         List<RepresentationPlan.Edit> edits = new ArrayList<>();
         List<RepresentationPlan.Argument> arguments = new ArrayList<>();
         List<RepresentationPlan.StackEdit> stacks = new ArrayList<>();
-        int temporaries = 0;
+        for (int index = 0; index < flow.instructionCount(); index++) {
+            if (!(flow.instruction(index) instanceof MethodInsnNode call) || !containerIntrinsic(call)) continue;
+            Type type = facts.types().get(call);
+            if (RepresentationQueries.isBox(call)) {
+                edits.add(new RepresentationPlan.Edit(location(index), RepresentationPlan.Action.REMOVE_BOXING, null, type, null, -1));
+            } else {
+                List<RepresentationRule> matches = rules.stream().filter(rule -> rule.kind() == TypeRule.Kind.READ
+                        && compatible(Type.getArgumentTypes(rule.helper().descriptor())[0], type)
+                        && compatible(type, Type.getReturnType(rule.helper().descriptor()))).toList();
+                if (matches.size() != 1) {
+                    problem(matches.isEmpty() ? "MISSING_READ_RULE" : "AMBIGUOUS_READ_RULE", index, -1, type.toString());
+                } else {
+                    edits.add(new RepresentationPlan.Edit(location(index), RepresentationPlan.Action.REPLACE_UNBOXING,
+                            ruleAccess.callable(matches.getFirst().helper()), type, null, -1));
+                }
+            }
+        }
         for (Operation operation : operations.values()) {
             if (!operation.active) continue;
             if (operation.choices.size() != 1) {
@@ -442,35 +505,27 @@ public final class MethodBodyRewriteAnalyzer {
             if (choice.source() != null) {
                 RepresentationRule rule = choice.source();
                 edits.add(new RepresentationPlan.Edit(location(operation.index), RepresentationPlan.Action.REPLACE_PRODUCER,
-                        choice.helper(), choice.result(), rule.binding(), rule.parameter()));
+                        ruleAccess.callable(choice.helper()), choice.result(), rule.binding(), rule.parameter()));
                 Type[] types = Type.getArgumentTypes(operation.call.desc);
                 for (int parameter = 0; parameter < types.length; parameter++) {
-                    if (types[parameter].equals(Type.LONG_TYPE)) {
-                        types[parameter] = resolved(flow.argument(operation.index, operation.call, parameter), operation.index);
-                    }
+                    types[parameter] = operandType(flow.argument(operation.index, operation.call, parameter), types[parameter]);
                 }
                 sourceInputs.put(operation.index, List.of(types));
-                temporaries += Arrays.stream(types).mapToInt(Type::getSize).sum()
-                        + (operation.call.getOpcode() == Opcodes.INVOKESTATIC ? 0 : 1);
             } else if (!choice.original()) {
-                calls.add(new ParameterRewritePlan.Invocation(operation.index, original, choice.helper()));
+                calls.add(new ParameterRewritePlan.Invocation(operation.index, original, ruleAccess.callable(choice.helper())));
             } else {
                 Type[] oldArguments = Type.getArgumentTypes(operation.call.desc);
-                boolean encoded = false;
-                int slots = 0;
                 for (int parameter = 0; parameter < oldArguments.length; parameter++) {
-                    Type type = oldArguments[parameter].equals(Type.LONG_TYPE)
-                            ? resolved(flow.argument(operation.index, operation.call, parameter), operation.index) : oldArguments[parameter];
-                    slots += type.getSize();
+                    if (!oldArguments[parameter].equals(Type.LONG_TYPE)) continue;
+                    Type type = operandType(flow.argument(operation.index, operation.call, parameter), oldArguments[parameter]);
                     if (type.equals(oldArguments[parameter])) continue;
+                    if (type.getSort() != Type.OBJECT) continue;
                     MethodKey encode = encoder(type, operation.index);
                     if (encode != null) {
                         arguments.add(new RepresentationPlan.Argument(location(operation.index), original, original, parameter,
                                 type, encode, binding.declaration().toString(), List.of()));
-                        encoded = true;
                     }
                 }
-                if (encoded) temporaries += slots;
             }
         }
         Type newReturn = Type.getReturnType(binding.implementation().descriptor());
@@ -492,6 +547,10 @@ public final class MethodBodyRewriteAnalyzer {
                     MethodKey encode = encoder(type, index);
                     if (encode != null) encoders.put(index, encode);
                 }
+            } else if (instruction instanceof org.objectweb.asm.tree.TypeInsnNode cast && cast.getOpcode() == Opcodes.CHECKCAST
+                    && cast.desc.equals("java/lang/Long") && touches(flow.top(index))) {
+                edits.add(new RepresentationPlan.Edit(location(index), RepresentationPlan.Action.CAST_REFERENCE,
+                        null, resolved(flow.top(index), index), null, -1));
             } else {
                 StackOperations.Shuffle shuffle = StackOperations.shuffle(flow, index);
                 if (shuffle != null) {
@@ -506,7 +565,6 @@ public final class MethodBodyRewriteAnalyzer {
                     }
                     if (changed) {
                         stacks.add(new RepresentationPlan.StackEdit(location(index), types, shuffle.order(), true, List.of(), List.of()));
-                        if (!shuffle.order().isEmpty()) temporaries += types.stream().mapToInt(Type::getSize).sum();
                     }
                 } else if (!(instruction instanceof MethodInsnNode)) {
                     for (MethodFlow.ConsumedInput input : flow.inputs(instruction)) {
@@ -521,12 +579,27 @@ public final class MethodBodyRewriteAnalyzer {
             }
         }
         localMetadata(localRanges);
-        RepresentationPlan operationsPlan = new RepresentationPlan(edits, arguments, List.of(), List.of(), List.of(),
-                List.of(), List.of(), List.of(), List.of(), stacks);
-        int required = method.maxLocals + ParameterRewritePlan.entrySlots(method.access, binding.implementation().descriptor()) + temporaries;
-        if (required > 65535) problem("LOCAL_VARIABLE_LIMIT", -1, -1, "Method body transformation requires " + required + " local slots");
-        return new ParameterRewritePlan(binding, locals, localRanges, returns, encoders, calls, sourceInputs, operationsPlan,
-                Map.of(), List.of(), Map.of(), flow.instructionCount(), required);
+        RepresentationPlan metadata = facts == null ? null : facts.containerPlan();
+        RepresentationPlan operationsPlan = new RepresentationPlan(edits, arguments,
+                metadata == null ? List.of() : metadata.locals(), ruleAccess.bridges(), List.of(),
+                metadata == null ? List.of() : metadata.dependencies(), metadata == null ? List.of() : metadata.methodSignatures(),
+                List.of(), metadata == null ? List.of() : metadata.signatureRewrites(), stacks);
+        return new MethodBodyEdits(locals, localRanges, returns, encoders, calls, sourceInputs, operationsPlan, List.of(), Map.of());
+    }
+
+    private Type operandType(OriginValue value, Type original) {
+        if (touches(value)) return resolved(value, -1);
+        if (facts == null || value == null) return original;
+        Type actual = null;
+        for (AbstractInsnNode origin : value.origins()) {
+            Set<Type> choices = domains.get(origin);
+            Type type = choices == null || choices.size() != 1 ? original : choices.iterator().next();
+            if (actual == null) actual = type;
+            else if (love.crysh.mixinta.bytecode.PrimitiveConversions.isNumeric(type)
+                    && love.crysh.mixinta.bytecode.PrimitiveConversions.isNumeric(actual)
+                    && type.getSort() > actual.getSort()) actual = type;
+        }
+        return actual == null ? original : actual;
     }
 
     private void localMetadata(List<ParameterRewritePlan.LocalRange> ranges) {
@@ -566,38 +639,14 @@ public final class MethodBodyRewriteAnalyzer {
         return flow.instructionCount();
     }
 
-    private MethodKey resolveHelper(String id, int version, MethodKey declaration) {
-        List<MethodNode> matches = owner.methods.stream().filter(candidate -> candidate.desc.equals(declaration.descriptor())
-                && helperOwnerMatches(candidate, declaration)
-                && annotations(candidate).stream().anyMatch(annotation -> id.equals(ClassFiles.value(annotation, "id", ""))
-                        && version == (int) ClassFiles.value(annotation, "version", 1))).toList();
-        if (matches.size() != 1 || (matches.getFirst().access & Opcodes.ACC_STATIC) == 0) {
+    private MethodKey resolveHelper(String id, int version, MethodKey declaration, String mergedOwner) {
+        MethodKey helper = RuleHelperResolver.resolve(id, version, declaration,
+                mergedOwner == null && !classes.containsKey(declaration.owner()) ? owner.name : mergedOwner, classes);
+        if (helper == null) {
             problem("ALGORITHM_HELPER_UNAVAILABLE", -1, -1, "Rule=" + id + " must resolve to one merged static helper");
             return null;
         }
-        MethodNode match = matches.getFirst();
-        return new MethodKey(owner.name, match.name, match.desc);
-    }
-
-    private static boolean helperOwnerMatches(MethodNode candidate, MethodKey declaration) {
-        AnnotationNode merged = ClassFiles.annotation(candidate.visibleAnnotations, MixinAnnotations.MERGED);
-        if (merged == null) merged = ClassFiles.annotation(candidate.invisibleAnnotations, MixinAnnotations.MERGED);
-        if (merged != null) {
-            String mixin = (String) ClassFiles.value(merged, "mixin", "");
-            return mixin.replace('.', '/').equals(declaration.owner());
-        }
-        return candidate.name.equals(declaration.name());
-    }
-
-    private static List<AnnotationNode> annotations(MethodNode method) {
-        List<AnnotationNode> result = new ArrayList<>();
-        AnnotationNode single = ClassFiles.annotation(method.visibleAnnotations, "Llove/crysh/mixinta/anno/TypeRule;");
-        if (single != null) result.add(single);
-        AnnotationNode repeated = ClassFiles.annotation(method.visibleAnnotations, "Llove/crysh/mixinta/anno/TypeRule$List;");
-        if (repeated != null && ClassFiles.value(repeated, "value", List.of()) instanceof List<?> values) {
-            values.forEach(value -> result.add((AnnotationNode) value));
-        }
-        return result;
+        return helper;
     }
 
     private InstructionLocation location(int index) { return new InstructionLocation(binding.original(), index); }

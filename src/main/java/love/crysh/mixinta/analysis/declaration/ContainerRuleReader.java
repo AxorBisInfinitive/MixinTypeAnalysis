@@ -25,7 +25,7 @@ import java.util.Set;
 public final class ContainerRuleReader {
     private static final String RULE = "Llove/crysh/mixinta/anno/ContainerRule;";
     private static final String LIST = "Llove/crysh/mixinta/anno/ContainerRule$List;";
-    static List<ContainerContract> read(ClassNode rules, ClassHierarchy hierarchy, MethodKey target, int parameter,
+    public static List<ContainerContract> read(ClassNode rules, ClassHierarchy hierarchy, MethodKey target, int parameter,
             List<Diagnostic> diagnostics) {
         List<AnnotationNode> declarations = new ArrayList<>();
         AnnotationNode single = ClassFiles.annotation(rules.visibleAnnotations, RULE);

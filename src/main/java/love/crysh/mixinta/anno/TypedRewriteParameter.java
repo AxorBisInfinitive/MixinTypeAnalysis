@@ -14,5 +14,8 @@ public @interface TypedRewriteParameter {
     /** 原目标方法名和完整 JVM 描述符。 */
     String method();
 
+    /** 递归推导可转换批次内派发固定的方法签名，并沿根规则迁移方法体。 */
+    boolean recursion() default false;
+
     boolean remap() default true;
 }

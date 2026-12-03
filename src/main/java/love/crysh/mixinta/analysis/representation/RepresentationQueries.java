@@ -4,6 +4,8 @@ import love.crysh.mixinta.analysis.container.ContainerOperation;
 import love.crysh.mixinta.analysis.container.ContainerSummary;
 import love.crysh.mixinta.analysis.container.StorageId;
 import love.crysh.mixinta.analysis.declaration.Migration;
+import love.crysh.mixinta.analysis.declaration.RepresentationRule;
+import love.crysh.mixinta.bytecode.ClassFiles;
 import love.crysh.mixinta.analysis.flow.OriginValue;
 import love.crysh.mixinta.bytecode.ClassHierarchy;
 import love.crysh.mixinta.bytecode.InputSymbols;
@@ -17,11 +19,28 @@ import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.TypeInsnNode;
+import org.objectweb.asm.tree.ClassNode;
 
 import java.util.Map;
+import java.util.List;
 
 /** 不依赖阶段可变状态的调用、容器与位置查询。 */
 final class RepresentationQueries {
+    static boolean typedHelperArgument(MethodInsnNode call, Type expected, Type representation,
+            List<RepresentationRule> rules, Map<String, ClassNode> classes, ClassHierarchy hierarchy) {
+        if (expected.getSort() != Type.OBJECT || !hierarchy.isAssignable(expected.getInternalName(), representation.getInternalName())) return false;
+        MethodKey invoked = symbol(call);
+        if (rules.stream().anyMatch(rule -> rule.helper().equals(invoked))) return true;
+        ClassNode owner = classes.get(call.owner);
+        if (owner == null || !call.name.startsWith("mixinta$rule$")) return false;
+        var bridge = ClassFiles.findMethod(owner, call.name, call.desc);
+        if (bridge == null) return false;
+        for (AbstractInsnNode instruction : bridge.instructions) {
+            if (instruction instanceof MethodInsnNode delegate
+                    && rules.stream().anyMatch(rule -> rule.helper().equals(symbol(delegate)))) return true;
+        }
+        return false;
+    }
     static Type[] longOperands(int opcode) {
         return switch (opcode) {
             case Opcodes.LNEG, Opcodes.L2I,

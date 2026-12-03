@@ -2,6 +2,7 @@ package love.crysh.mixinta.analysis;
 
 import love.crysh.mixinta.analysis.declaration.Migration;
 import love.crysh.mixinta.analysis.declaration.AlgorithmRuleReader;
+import love.crysh.mixinta.analysis.declaration.ContainerRuleReader;
 import love.crysh.mixinta.analysis.declaration.MixinAnnotations;
 import love.crysh.mixinta.analysis.declaration.OverwriteBinding;
 import love.crysh.mixinta.analysis.declaration.OverwriteDeclaration;
@@ -190,11 +191,21 @@ public final class TypedOverwriteAnalyzer {
                         binding.declaration().descriptor());
                 List<RepresentationMigration> representations = RepresentationRuleReader.read(binding.original(),
                         declarationMethod, mixin.name, targets, mixins, hierarchy, diagnostics, effectiveTargets);
+                var rewriteRules = RepresentationRuleReader.readRewriteRules(binding, declarationMethod, mixins, hierarchy,
+                        effectiveTargets, diagnostics);
+                var algorithms = AlgorithmRuleReader.read(binding, new ArrayList<>(mixins.values()), hierarchy, effectiveTargets, diagnostics);
+                var containers = new java.util.LinkedHashSet<>(rewriteRules.containers());
+                for (String ruleOwner : algorithms.stream().map(rule -> rule.helperDeclaration().owner()).distinct().toList()) {
+                    containers.addAll(ContainerRuleReader.read(mixins.get(ruleOwner), hierarchy, binding.original(), -1, diagnostics));
+                }
                 binding = new ParameterRewriteBinding(binding.declaration(), binding.original(), binding.implementation(),
-                        binding.access(), binding.remap(), AlgorithmRuleReader.read(binding,
-                                new ArrayList<>(mixins.values()), hierarchy, effectiveTargets, diagnostics),
-                        RepresentationRuleReader.readRewriteRules(binding, declarationMethod, mixins, hierarchy,
-                                effectiveTargets, diagnostics));
+                        binding.access(), binding.remap(), algorithms,
+                        rewriteRules.rules(), binding.recursion(), binding.recursiveOrigins(), List.copyOf(containers));
+                List<love.crysh.mixinta.analysis.container.ContainerContract> contracts = List.copyOf(containers);
+                representations = representations.stream().map(representation -> new RepresentationMigration(
+                        representation.id(), representation.target(), representation.parameter(), representation.representation(),
+                        representation.rulesOwner(), representation.rules(), contracts, representation.originalSignature(),
+                        representation.implementationSignature(), representation.implementationMethod(), representation.kind(), representation.originalType())).toList();
                 if (!claimed.add(binding.original())) {
                     diagnostics.add(problem("DUPLICATE_TARGET", binding.declaration(), binding.original().toString()));
                     continue;

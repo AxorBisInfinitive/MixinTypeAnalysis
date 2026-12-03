@@ -87,7 +87,10 @@ public final class TransformationPlan {
     public Set<String> modifiedClasses() {
         Set<String> modified = new HashSet<>(overwriteClasses);
         migrations.forEach(value -> modified.add(value.original().owner()));
-        parameterRewritePlans.forEach(value -> modified.add(value.binding().original().owner()));
+        parameterRewritePlans.forEach(value -> {
+            modified.add(value.binding().original().owner());
+            value.operations().bridges().forEach(bridge -> modified.add(bridge.method().owner()));
+        });
         calls.forEach(value -> modified.add(value.caller().owner()));
         returns.forEach(value -> modified.add(value.caller().owner()));
         for (RepresentationPlan plan : representationPlans) {
@@ -103,7 +106,16 @@ public final class TransformationPlan {
 
     /** 返回发布后失效的原方法标识，供域外引用检查使用。 */
     public Set<MethodKey> retiredMethods() {
-        return migrations.stream().map(Migration::original).collect(java.util.stream.Collectors.toUnmodifiableSet());
+        return migrations.stream().filter(migration -> !migration.original().equals(migration.implementation()))
+                .map(Migration::original).collect(java.util.stream.Collectors.toUnmodifiableSet());
+    }
+
+    /** 最终合成表示与方法体约束决定发布后的表示分析边界。 */
+    public boolean hasRepresentationMigrations() {
+        return migrations.stream().anyMatch(migration -> !migration.representations().isEmpty())
+                || parameterRewritePlans.stream().anyMatch(plan -> plan.invocations().stream().anyMatch(call ->
+                Type.getReturnType(call.original().descriptor()).equals(Type.LONG_TYPE)
+                        && Type.getReturnType(call.replacement().descriptor()).getSort() == Type.OBJECT));
     }
 
     public Map<String, byte[]> apply() {
@@ -133,6 +145,21 @@ public final class TransformationPlan {
         Set<String> modified = modifiedClasses();
         Map<MethodKey, AbstractInsnNode[]> representationInstructions = new HashMap<>();
         Map<MethodInsnNode, InvocationBinding> invocationBindings = new java.util.LinkedHashMap<>();
+        for (ParameterRewritePlan plan : parameterRewritePlans) {
+            MethodKey caller = plan.binding().implementation();
+            MethodNode method = ClassFiles.findMethod(nodes.get(caller.owner()), caller.name(), caller.descriptor());
+            MethodBodyProjection projection = methodProjections.get(caller);
+            Map<Integer, String> inputOwners = new HashMap<>();
+            plan.invocations().forEach(call -> inputOwners.put(call.instruction(), call.original().owner()));
+            plan.operations().arguments().forEach(argument -> inputOwners.put(argument.location().instruction(), argument.original().owner()));
+            AbstractInsnNode[] instructions = method.instructions.toArray();
+            for (int index = 0; index < instructions.length; index++) {
+                if (!(instructions[index] instanceof MethodInsnNode call)) continue;
+                int original = projection.originalPoint(index).instruction();
+                String inputOwner = inputOwners.get(original);
+                if (inputOwner != null) invocationBindings.put(call, new InvocationBinding(caller, original, inputOwner));
+            }
+        }
         for (CallSite call : calls) {
             MethodKey key = call.caller();
             MethodNode method = ClassFiles.findMethod(nodes.get(key.owner()), key.name(), key.descriptor());

@@ -2,10 +2,14 @@ package love.crysh.mixinta.analysis.representation;
 
 import love.crysh.mixinta.analysis.declaration.Migration;
 import love.crysh.mixinta.analysis.declaration.ParameterRewriteBinding;
+import love.crysh.mixinta.analysis.declaration.RuleHelperResolver;
+import love.crysh.mixinta.anno.TypeRule;
 import love.crysh.mixinta.analysis.flow.MethodFlow;
 import love.crysh.mixinta.analysis.flow.OriginValue;
 import love.crysh.mixinta.analysis.plan.ParameterRewritePlan;
 import love.crysh.mixinta.analysis.plan.RepresentationPlan;
+import love.crysh.mixinta.analysis.plan.MethodBodyEdits;
+import love.crysh.mixinta.analysis.plan.ParameterRewritePlanner;
 import love.crysh.mixinta.bytecode.ClassFiles;
 import love.crysh.mixinta.bytecode.ClassHierarchy;
 import love.crysh.mixinta.bytecode.InputSymbols;
@@ -28,7 +32,6 @@ import org.objectweb.asm.tree.MultiANewArrayInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -46,21 +49,26 @@ public final class PrimitiveMethodBodyAnalyzer {
     private final List<Diagnostic> diagnostics;
     private final Map<AbstractInsnNode, Type> types = new IdentityHashMap<>();
     private final Set<AbstractInsnNode> migrated = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Set<AbstractInsnNode> unknownTypes = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
     private final Map<Integer, Migration> calls = new LinkedHashMap<>();
     private final Map<Integer, MethodKey> resolvedCalls = new LinkedHashMap<>();
+    private final Map<Integer, MethodKey> ruleCalls = new LinkedHashMap<>();
+    private final Map<Integer, MethodKey> sourceCalls = new LinkedHashMap<>();
+    private final Map<Integer, Type> returnDemands = new LinkedHashMap<>();
+    private final Map<Integer, Type> parameterDemands = new LinkedHashMap<>();
+    private final Map<Integer, Set<MethodKey>> ambiguousRules = new LinkedHashMap<>();
     private final List<ParameterRewritePlan.PrimitiveOperation> operations = new ArrayList<>();
     private final Map<Integer, Type> localAccesses = new LinkedHashMap<>();
     private final Map<Integer, Type> increments = new LinkedHashMap<>();
-    private final Map<Integer, Integer> localSlots = new LinkedHashMap<>();
     private final List<RepresentationPlan.Argument> arguments = new ArrayList<>();
     private final List<ParameterRewritePlan.Invocation> invocations = new ArrayList<>();
     private final Set<Diagnostic> issues = new LinkedHashSet<>();
 
     private PrimitiveMethodBodyAnalyzer(ParameterRewriteBinding binding, MethodNode method,
-            ClassHierarchy hierarchy, List<Diagnostic> diagnostics) {
+            ClassHierarchy hierarchy, List<Diagnostic> diagnostics, MethodFlow flow) {
         this.binding = binding;
         this.method = method;
-        this.flow = new MethodFlow(binding.original().owner(), method);
+        this.flow = flow;
         this.hierarchy = hierarchy;
         this.diagnostics = diagnostics;
     }
@@ -68,43 +76,342 @@ public final class PrimitiveMethodBodyAnalyzer {
     public static ParameterRewritePlan analyze(ParameterRewriteBinding binding, Map<String, ClassNode> classes,
             Map<MethodKey, Migration> migrations, InputSymbols symbols, ClassHierarchy hierarchy,
             List<Diagnostic> diagnostics) {
+        return analyze(binding, classes, migrations, symbols, hierarchy, diagnostics, null);
+    }
+
+    public static ParameterRewritePlan analyze(ParameterRewriteBinding binding, Map<String, ClassNode> classes,
+            Map<MethodKey, Migration> migrations, InputSymbols symbols, ClassHierarchy hierarchy,
+            List<Diagnostic> diagnostics, SignatureFacts facts) {
+        MethodBodyEdits edits = collect(binding, classes, migrations, symbols, hierarchy, diagnostics, facts);
+        return edits == null ? null : ParameterRewritePlanner.build(binding, List.of(edits), classes, diagnostics, facts);
+    }
+
+    public static MethodBodyEdits collect(ParameterRewriteBinding binding, Map<String, ClassNode> classes,
+            Map<MethodKey, Migration> migrations, InputSymbols symbols, ClassHierarchy hierarchy,
+            List<Diagnostic> diagnostics, SignatureFacts facts) {
         var owner = classes.get(binding.original().owner());
         MethodNode method = owner == null ? null
                 : ClassFiles.findMethod(owner, binding.original().name(), binding.original().descriptor());
         MethodNode placeholder = owner == null ? null
                 : ClassFiles.findMethod(owner, binding.implementation().name(), binding.implementation().descriptor());
-        if (method == null || placeholder == null) {
+        if (method == null || !binding.synthetic() && placeholder == null) {
             diagnostics.add(new Diagnostic("PARAMETER_REWRITE_TARGET_NOT_FOUND", binding.original(), -1, -1,
                     "Original body and signature placeholder must both survive Mixin"));
             return null;
         }
-        PrimitiveMethodBodyAnalyzer analyzer = new PrimitiveMethodBodyAnalyzer(binding, method, hierarchy, diagnostics);
+        PrimitiveMethodBodyAnalyzer analyzer = new PrimitiveMethodBodyAnalyzer(binding, method, hierarchy, diagnostics,
+                facts == null ? new MethodFlow(binding.original().owner(), method) : facts.flow());
         if (analyzer.flow.failure() != null) {
             diagnostics.add(new Diagnostic("INVALID_PARAMETER_REWRITE_FLOW", binding.original(), -1, -1,
                     analyzer.flow.failure().getMessage()));
             return null;
         }
-        return analyzer.analyze(classes, migrations, symbols, placeholder);
+        return analyzer.analyze(classes, migrations, symbols, facts);
     }
 
-    private ParameterRewritePlan analyze(Map<String, ClassNode> classes, Map<MethodKey, Migration> migrations,
-            InputSymbols symbols, MethodNode placeholder) {
+    private MethodBodyEdits analyze(Map<String, ClassNode> classes, Map<MethodKey, Migration> migrations,
+            InputSymbols symbols, SignatureFacts facts) {
         int diagnosticStart = diagnostics.size();
-        if (!binding.rules().isEmpty()) {
+        RuleAccess ruleAccess = new RuleAccess(binding.original(), classes, diagnostics);
+        if (!binding.rules().isEmpty() && facts == null) {
             diagnostics.add(new Diagnostic("PRIMITIVE_ALGORITHM_RULE_NOT_IMPLEMENTED", binding.original(), -1, -1,
                     "Primitive TypeRule.ALGORITHM execution is not supported by the numeric method-body planner"));
         }
         initializeParameters();
         resolveCalls(migrations, symbols);
+        if (facts != null) {
+            types.putAll(facts.types());
+            facts.calls().forEach((index, replacement) -> {
+                MethodInsnNode call = (MethodInsnNode) flow.instruction(index);
+                calls.put(index, new Migration(new MethodKey(call.owner, call.name, call.desc), ruleAccess.callable(replacement), Opcodes.ACC_STATIC, List.of()));
+            });
+            migrated.addAll(facts.migrated());
+        }
+        migrated.removeIf(origin -> !PrimitiveConversions.isNumeric(types.get(origin)));
         propagateTypes();
-        planCalls(classes);
+        planCalls(facts);
         planInstructions();
         for (Diagnostic issue : issues) diagnostics.add(issue);
         if (diagnostics.size() != diagnosticStart) return null;
-        return new ParameterRewritePlan(binding, localAccesses, localRanges(), Set.of(), Map.of(), invocations,
-                Map.of(), new RepresentationPlan(List.of(), arguments, List.of(), List.of(), List.of(),
-                        List.of(), List.of(), List.of(), List.of()), localSlots, operations, increments,
-                flow.instructionCount(), requiredLocals(classes));
+        RepresentationPlan containerPlan = facts == null ? null : facts.containerPlan();
+        if (facts != null) diagnostics.addAll(facts.containerDiagnostics());
+        if (diagnostics.size() != diagnosticStart) return null;
+        return new MethodBodyEdits(localAccesses, localRanges(), Set.of(), Map.of(), invocations,
+                Map.of(), new RepresentationPlan(containerPlan == null ? List.of() : containerPlan.edits(), arguments,
+                        containerPlan == null ? List.of() : containerPlan.locals(), ruleAccess.bridges(), List.of(),
+                        containerPlan == null ? List.of() : containerPlan.dependencies(),
+                        containerPlan == null ? List.of() : containerPlan.methodSignatures(), List.of(),
+                        containerPlan == null ? List.of() : containerPlan.signatureRewrites()), operations, increments);
+    }
+
+    /** 复用正式规划的数值传播，返回调用实参和返回来源上的迁移约束。 */
+    public static SignatureFacts inferSignature(ParameterRewriteBinding binding, MethodNode method,
+            Map<MethodKey, Migration> migrations, Set<MethodKey> unresolvedReturns, ClassHierarchy hierarchy,
+            List<Diagnostic> diagnostics) {
+        return inferSignature(binding, method, migrations, unresolvedReturns, hierarchy, diagnostics, Map.of());
+    }
+
+    public static SignatureFacts inferSignature(ParameterRewriteBinding binding, MethodNode method,
+            Map<MethodKey, Migration> migrations, Set<MethodKey> unresolvedReturns, ClassHierarchy hierarchy,
+            List<Diagnostic> diagnostics, Map<String, ClassNode> classes) {
+        return inferSignature(binding, method, migrations, unresolvedReturns, hierarchy, diagnostics, classes,
+                new MethodBodyContainerAnalysis(classes, Set.of(), hierarchy, new love.crysh.mixinta.analysis.AnalysisMetrics()));
+    }
+
+    public static SignatureFacts inferSignature(ParameterRewriteBinding binding, MethodNode method,
+            Map<MethodKey, Migration> migrations, Set<MethodKey> unresolvedReturns, ClassHierarchy hierarchy,
+            List<Diagnostic> diagnostics, Map<String, ClassNode> classes, MethodBodyContainerAnalysis containers) {
+        PrimitiveMethodBodyAnalyzer analyzer = new PrimitiveMethodBodyAnalyzer(binding, method, hierarchy, diagnostics, containers.source(binding, method));
+        if (analyzer.flow.failure() != null) {
+            diagnostics.add(new Diagnostic("INVALID_PARAMETER_REWRITE_FLOW", binding.original(), -1, -1,
+                    analyzer.flow.failure().getMessage()));
+            return new SignatureFacts(analyzer.flow, Map.of(), Type.getReturnType(method.desc), Map.of(), Map.of(), Map.of(), Map.of(), Map.of(), Set.of(),
+                    new RepresentationPlan(List.of(), List.of(), List.of(), List.of(), List.of(), List.of()), List.of());
+        }
+        analyzer.initializeParameters();
+        analyzer.resolveCalls(migrations, InputSymbols.empty());
+        analyzer.resolvedCalls.forEach((index, selected) -> {
+            if (unresolvedReturns.contains(selected)) analyzer.unknownTypes.add(analyzer.flow.instruction(index));
+        });
+        Set<List<Object>> states = new LinkedHashSet<>();
+        boolean settled = false;
+        while (states.add(List.of(Map.copyOf(analyzer.types), Map.copyOf(analyzer.ruleCalls),
+                Map.copyOf(analyzer.returnDemands), Map.copyOf(analyzer.parameterDemands), Map.copyOf(analyzer.sourceCalls)))) {
+            Map<AbstractInsnNode, Type> before = Map.copyOf(analyzer.types);
+            Map<Integer, Type> beforeDemands = Map.copyOf(analyzer.returnDemands);
+            Map<Integer, MethodKey> beforeCalls = Map.copyOf(analyzer.ruleCalls);
+            Map<Integer, Type> beforeParameters = Map.copyOf(analyzer.parameterDemands);
+            Map<Integer, MethodKey> beforeSources = Map.copyOf(analyzer.sourceCalls);
+            analyzer.propagateTypes();
+            analyzer.inferRules(classes);
+            Set<AbstractInsnNode> proven = analyzer.migrated.stream().filter(origin -> {
+                int index = analyzer.flow.indexOf(origin);
+                return index < 0 || analyzer.ruleCalls.containsKey(index) || analyzer.sourceCalls.containsKey(index)
+                        || analyzer.resolvedCalls.containsKey(index) && !analyzer.unknownTypes.contains(origin);
+            }).collect(java.util.stream.Collectors.toSet());
+            containers.propagate(binding, analyzer.flow, analyzer.types, analyzer.migrated, value -> analyzer.valueType(value, -1), analyzer.returnDemands, proven);
+            if (before.equals(analyzer.types) && beforeDemands.equals(analyzer.returnDemands)
+                    && beforeCalls.equals(analyzer.ruleCalls) && beforeParameters.equals(analyzer.parameterDemands)
+                    && beforeSources.equals(analyzer.sourceCalls)) {
+                settled = true;
+                break;
+            }
+        }
+        if (!settled) analyzer.issue("RECURSIVE_ANALYSIS_DID_NOT_CONVERGE", -1, -1, "Method-body rule states repeated");
+        Map<Integer, Map<Integer, Type>> arguments = new LinkedHashMap<>();
+        Type result = null;
+        boolean migratedReturn = false;
+        for (int index = 0; index < analyzer.flow.instructionCount(); index++) {
+            if (!analyzer.flow.reachable(index)) continue;
+            AbstractInsnNode instruction = analyzer.flow.instruction(index);
+            if (instruction instanceof MethodInsnNode call) {
+                Map<Integer, Type> parameters = new LinkedHashMap<>();
+                Type[] original = Type.getArgumentTypes(call.desc);
+                for (int parameter = 0; parameter < original.length; parameter++) {
+                    OriginValue value = analyzer.flow.argument(index, call, parameter);
+                    Type actual = analyzer.signatureType(value, index);
+                    if (actual != null && analyzer.touches(value) && supportedChange(original[parameter], actual)
+                            && !actual.equals(original[parameter])) {
+                        parameters.put(parameter, actual);
+                    }
+                }
+                if (!parameters.isEmpty()) arguments.put(index, Map.copyOf(parameters));
+            }
+            if (instruction.getOpcode() >= Opcodes.IRETURN && instruction.getOpcode() <= Opcodes.ARETURN) {
+                OriginValue value = analyzer.flow.top(index);
+                Type actual = analyzer.signatureType(value, index);
+                if (actual != null) {
+                    result = analyzer.mergeReturn(result, actual, index);
+                    migratedReturn |= analyzer.touches(value);
+                }
+            }
+        }
+        Type originalReturn = Type.getReturnType(method.desc);
+        Type returned = migratedReturn && result != null ? result : originalReturn;
+        if (PrimitiveConversions.isNumeric(originalReturn) && result == null) returned = null;
+        diagnostics.addAll(analyzer.issues);
+        analyzer.ambiguousRules.forEach((index, candidates) -> diagnostics.add(new Diagnostic(
+                "AMBIGUOUS_PARAMETER_REWRITE_OPERATION", binding.original(), index, -1, "Rule candidates=" + candidates)));
+        var containerPlan = containers.numericPlan(binding);
+        return new SignatureFacts(analyzer.flow, arguments, returned, analyzer.returnDemands, analyzer.ruleCalls,
+                analyzer.sourceCalls, analyzer.parameterDemands, analyzer.types, analyzer.migrated, containerPlan.plan(), containerPlan.diagnostics());
+    }
+
+    private static boolean supportedChange(Type before, Type after) {
+        return before.equals(after) || PrimitiveConversions.isNumeric(before) && PrimitiveConversions.isNumeric(after)
+                || before.equals(Type.LONG_TYPE) && after.getSort() == Type.OBJECT;
+    }
+
+    private Type mergeReturn(Type previous, Type actual, int index) {
+        if (previous == null || previous.equals(actual)) return actual;
+        if (PrimitiveConversions.isNumeric(previous) && PrimitiveConversions.isNumeric(actual)) return promote(previous, actual);
+        if (previous.getSort() == Type.OBJECT && actual.getSort() == Type.OBJECT) {
+            return Type.getObjectType(hierarchy.commonSuperType(previous.getInternalName(), actual.getInternalName()));
+        }
+        issue("RECURSIVE_RETURN_CONFLICT", index, -1, previous + " and " + actual);
+        return previous;
+    }
+
+    private void requireReturn(OriginValue value, Type expected) {
+        if (value == null || expected.getSort() != Type.OBJECT) return;
+        for (AbstractInsnNode origin : value.origins()) {
+            int parameterSlot = -1 - flow.indexOf(origin);
+            if (parameterSlot >= 0) {
+                Type[] parameters = Type.getArgumentTypes(binding.original().descriptor());
+                int slot = (method.access & Opcodes.ACC_STATIC) == 0 ? 1 : 0;
+                for (int parameter = 0; parameter < parameters.length; parameter++) {
+                    if (slot == parameterSlot && parameters[parameter].equals(Type.LONG_TYPE)) {
+                        Type previous = parameterDemands.putIfAbsent(parameter, expected);
+                        if (previous != null && !previous.equals(expected)) issue("RECURSIVE_SIGNATURE_CONFLICT", -1, parameter, previous + " and " + expected);
+                    }
+                    slot += parameters[parameter].getSize();
+                }
+            }
+            if (origin instanceof MethodInsnNode call && Type.getReturnType(call.desc).equals(Type.LONG_TYPE)) {
+                int index = flow.indexOf(origin);
+                Type previous = returnDemands.putIfAbsent(index, expected);
+                if (previous != null && !referenceAssignable(expected, previous)) {
+                    if (referenceAssignable(previous, expected)) returnDemands.put(index, expected);
+                    else issue("RECURSIVE_RETURN_CONFLICT", index, -1, previous + " and " + expected);
+                }
+            }
+        }
+    }
+
+    private void inferRules(Map<String, ClassNode> classes) {
+        ambiguousRules.clear();
+        Type expectedReturn = Type.getReturnType(binding.implementation().descriptor());
+        for (int index = 0; index < flow.instructionCount(); index++) {
+            if (!flow.reachable(index)) continue;
+            AbstractInsnNode instruction = flow.instruction(index);
+            if (instruction.getOpcode() >= Opcodes.IRETURN && instruction.getOpcode() <= Opcodes.ARETURN) {
+                requireReturn(flow.top(index), expectedReturn);
+            }
+            if (!(instruction instanceof MethodInsnNode call)) continue;
+            Type proven = types.get(call);
+            if (migrated.contains(call) && proven != null && proven.getSort() == Type.OBJECT
+                    && Type.getReturnType(call.desc).equals(Type.LONG_TYPE)) requireReturn(OriginValue.of(1, call), proven);
+            Migration migration = calls.get(index);
+            if (migration != null) {
+                Type[] parameters = Type.getArgumentTypes(migration.implementation().descriptor());
+                for (int parameter = 0; parameter < parameters.length; parameter++) {
+                    requireReturn(flow.argument(index, call, parameter), parameters[parameter]);
+                }
+            }
+            boolean active = returnDemands.containsKey(index);
+            Type[] original = Type.getArgumentTypes(call.desc);
+            for (int parameter = 0; parameter < original.length; parameter++) active |= touches(flow.argument(index, call, parameter));
+            if (!active) continue;
+            MethodKey symbol = new MethodKey(call.owner, call.name, call.desc);
+            MethodKey selected;
+            try {
+                selected = hierarchy.selectInvocation(binding.original(), symbol, call.getOpcode());
+            } catch (IllegalArgumentException missing) {
+                continue;
+            }
+            Set<MethodKey> choices = new LinkedHashSet<>();
+            for (var rule : binding.rules()) {
+                if (call.getOpcode() != Opcodes.INVOKESTATIC || !rule.operation().equals(selected)) continue;
+                MethodKey helper = RuleHelperResolver.resolve(rule.id(), rule.version(), rule.helperDeclaration(), rule.mergedOwner(), classes);
+                if (helper == null) {
+                    issue("ALGORITHM_HELPER_UNAVAILABLE", index, -1, rule.helperDeclaration().toString());
+                    continue;
+                }
+                Type[] parameters = Type.getArgumentTypes(helper.descriptor());
+                boolean accepted = true;
+                for (int parameter = 0; parameter < parameters.length; parameter++) {
+                    accepted &= acceptsRuleArgument(parameters[parameter], flow.argument(index, call, parameter), index);
+                }
+                Type demanded = returnDemands.get(index);
+                if (accepted && (demanded == null || referenceAssignable(demanded, Type.getReturnType(helper.descriptor())))) choices.add(helper);
+            }
+            if (!choices.isEmpty()) {
+                for (int parameter = 0; parameter < original.length; parameter++) {
+                    Set<Type> expected = new LinkedHashSet<>();
+                    for (MethodKey choice : choices) expected.add(Type.getArgumentTypes(choice.descriptor())[parameter]);
+                    if (expected.size() == 1) requireReturn(flow.argument(index, call, parameter), expected.iterator().next());
+                }
+            }
+            if (choices.size() > 1) {
+                ambiguousRules.put(index, choices);
+            } else if (choices.size() == 1) {
+                if (migration != null && !ruleCalls.containsKey(index)) {
+                    issue("ALGORITHM_TARGET_CONFLICT", index, -1, selected.toString());
+                    continue;
+                }
+                MethodKey helper = choices.iterator().next();
+                sourceCalls.remove(index);
+                ruleCalls.put(index, helper);
+                Type result = Type.getReturnType(helper.descriptor());
+                types.put(call, result);
+                unknownTypes.remove(call);
+                if (!result.equals(Type.getReturnType(call.desc))) migrated.add(call);
+                continue;
+            }
+            if (ruleCalls.remove(index) != null) {
+                types.remove(call);
+                migrated.remove(call);
+            }
+            Type demanded = returnDemands.get(index);
+            if (demanded == null) continue;
+            Set<MethodKey> producers = new LinkedHashSet<>();
+            for (var rule : binding.representationRules()) {
+                if (rule.kind() != TypeRule.Kind.SOURCE || !symbol.equals(rule.source())) continue;
+                if (!referenceAssignable(demanded, Type.getReturnType(rule.helper().descriptor()))) continue;
+                MethodKey helper = RuleHelperResolver.resolve(rule.id(), rule.version(), rule.helper(), rule.mergedOwner(), classes);
+                if (helper != null) {
+                    producers.add(helper);
+                }
+            }
+            if (producers.size() == 1) {
+                sourceCalls.put(index, producers.iterator().next());
+                types.put(call, Type.getReturnType(producers.iterator().next().descriptor()));
+                unknownTypes.remove(call);
+                migrated.add(call);
+            } else if (producers.size() > 1) {
+                sourceCalls.remove(index);
+                ambiguousRules.put(index, producers);
+            } else if (sourceCalls.remove(index) != null) {
+                types.remove(call);
+                migrated.remove(call);
+            }
+        }
+    }
+
+    private boolean acceptsRuleArgument(Type expected, OriginValue argument, int index) {
+        Type actual = signatureType(argument, index);
+        if (actual == null || actual.equals(expected)) return true;
+        if (PrimitiveConversions.isNumeric(actual) && PrimitiveConversions.isNumeric(expected)) return true;
+        if (actual.getSort() == Type.OBJECT && expected.getSort() == Type.OBJECT) {
+            return hierarchy.isAssignable(expected.getInternalName(), actual.getInternalName());
+        }
+        return expected.getSort() == Type.OBJECT && argument != null && !argument.origins().isEmpty()
+                && argument.origins().stream().allMatch(origin -> origin instanceof MethodInsnNode producer
+                && Type.getReturnType(producer.desc).equals(Type.LONG_TYPE) && !types.containsKey(origin));
+    }
+
+    private boolean referenceAssignable(Type expected, Type actual) {
+        return expected.equals(actual) || expected.getSort() == Type.OBJECT && actual.getSort() == Type.OBJECT
+                && hierarchy.isAssignable(expected.getInternalName(), actual.getInternalName());
+    }
+
+    /** returned 为空时，数值返回尚依赖未求得类型的递归调用。 */
+    public record SignatureFacts(MethodFlow flow, Map<Integer, Map<Integer, Type>> arguments, Type returned,
+            Map<Integer, Type> returnDemands, Map<Integer, MethodKey> calls, Map<Integer, MethodKey> sources,
+            Map<Integer, Type> parameters, Map<AbstractInsnNode, Type> types, Set<AbstractInsnNode> migrated,
+            RepresentationPlan containerPlan, List<Diagnostic> containerDiagnostics) {
+        public SignatureFacts {
+            Map<Integer, Map<Integer, Type>> copy = new LinkedHashMap<>();
+            arguments.forEach((index, positions) -> copy.put(index, Map.copyOf(positions)));
+            arguments = Map.copyOf(copy);
+            returnDemands = Map.copyOf(returnDemands);
+            calls = Map.copyOf(calls);
+            sources = Map.copyOf(sources);
+            parameters = Map.copyOf(parameters);
+            types = Map.copyOf(types);
+            migrated = Set.copyOf(migrated);
+            containerDiagnostics = List.copyOf(containerDiagnostics);
+        }
     }
 
     private void initializeParameters() {
@@ -113,10 +420,8 @@ public final class PrimitiveMethodBodyAnalyzer {
         int slot = (method.access & Opcodes.ACC_STATIC) == 0 ? 1 : 0;
         for (int index = 0; index < oldArguments.length; index++) {
             AbstractInsnNode origin = parameterOrigin(slot);
-            if (PrimitiveConversions.isNumeric(newArguments[index])) types.put(origin, newArguments[index]);
-            if (PrimitiveConversions.isNumeric(oldArguments[index])
-                    && PrimitiveConversions.isNumeric(newArguments[index])
-                    && !oldArguments[index].equals(newArguments[index])) migrated.add(origin);
+            types.put(origin, newArguments[index]);
+            if (!oldArguments[index].equals(newArguments[index])) migrated.add(origin);
             slot += oldArguments[index].getSize();
         }
     }
@@ -141,8 +446,7 @@ public final class PrimitiveMethodBodyAnalyzer {
                 resolvedCalls.put(index, selected);
                 Type returned = Type.getReturnType(migration.implementation().descriptor());
                 Type originalReturn = Type.getReturnType(migration.original().descriptor());
-                if (PrimitiveConversions.isNumeric(returned)
-                        && PrimitiveConversions.isNumeric(originalReturn)) {
+                if (supportedChange(originalReturn, returned)) {
                     types.put(call, returned);
                     if (!returned.equals(originalReturn)) migrated.add(call);
                 }
@@ -158,12 +462,33 @@ public final class PrimitiveMethodBodyAnalyzer {
             for (int index = 0; index < flow.instructionCount(); index++) {
                 if (!flow.reachable(index)) continue;
                 AbstractInsnNode instruction = flow.instruction(index);
+                if (instruction instanceof IincInsnNode increment) {
+                    OriginValue value = flow.local(index, increment.var);
+                    if (value.origins().stream().anyMatch(unknownTypes::contains)) {
+                        changed |= unknownTypes.add(instruction);
+                        continue;
+                    }
+                    Type actual = valueType(value, index);
+                    if (touches(value) && PrimitiveConversions.isNumeric(actual)) {
+                        changed |= unknownTypes.remove(instruction);
+                        Type previous = types.put(instruction, computationType(actual));
+                        migrated.add(instruction);
+                        changed |= !computationType(actual).equals(previous);
+                    }
+                    continue;
+                }
                 int opcode = instruction.getOpcode();
+                if (isArithmetic(opcode) && stackInputs(index, inputCount(opcode)).stream()
+                        .anyMatch(value -> value.origins().stream().anyMatch(unknownTypes::contains))) {
+                    changed |= unknownTypes.add(instruction);
+                    continue;
+                }
                 Type output = numericOperationResult(index, opcode);
                 if (output == null) continue;
                 List<OriginValue> inputs = stackInputs(index, inputCount(opcode));
                 if (inputs.stream().noneMatch(this::touches)) continue;
                 Type previous = types.put(instruction, output);
+                changed |= unknownTypes.remove(instruction);
                 migrated.add(instruction);
                 changed |= !output.equals(previous);
             }
@@ -208,9 +533,10 @@ public final class PrimitiveMethodBodyAnalyzer {
         return inputs;
     }
 
-    private void planCalls(Map<String, ClassNode> classes) {
+    private void planCalls(SignatureFacts facts) {
         for (int index = 0; index < flow.instructionCount(); index++) {
             if (!flow.reachable(index) || !(flow.instruction(index) instanceof MethodInsnNode call)) continue;
+            if (facts != null && facts.sources().containsKey(index)) continue;
             MethodKey original = new MethodKey(call.owner, call.name, call.desc);
             Migration migration = calls.get(index);
             MethodKey replacement = migration == null ? original : migration.implementation();
@@ -229,6 +555,8 @@ public final class PrimitiveMethodBodyAnalyzer {
                     actual = flow.stackType(index, stackPosition);
                 }
                 Type expected = newArguments[parameter];
+                if (isReference(expected) && value != null && !value.origins().isEmpty()
+                        && value.origins().stream().allMatch(origin -> origin.getOpcode() == Opcodes.ACONST_NULL)) continue;
                 MethodKey boxingReplacement = migratedBoxingCall(call, value, expected, actual);
                 if (boxingReplacement != null) {
                     invocations.add(new ParameterRewritePlan.Invocation(index, original, boxingReplacement));
@@ -237,6 +565,16 @@ public final class PrimitiveMethodBodyAnalyzer {
                 }
                 if (actual != null && PrimitiveConversions.isNumeric(actual) && PrimitiveConversions.isNumeric(expected)) {
                     if (!actual.equals(expected) || !oldArguments[parameter].equals(expected)) {
+                        arguments.add(new RepresentationPlan.Argument(new InstructionLocation(binding.original(), index),
+                                original, replacement, parameter, actual, null, binding.declaration().toString(), List.of()));
+                        hasArgumentChange = true;
+                    }
+                } else if (actual != null && isReference(actual) && isReference(expected)) {
+                    if (!touches(value) && oldArguments[parameter].equals(expected)) continue;
+                    if (!hierarchy.isAssignable(expected.getInternalName(), actual.getInternalName())) {
+                        issue("PARAMETER_REWRITE_REFERENCE_TYPE_CONFLICT", index, parameter,
+                                actual + " -> " + expected + " at " + original);
+                    } else if (!oldArguments[parameter].equals(expected)) {
                         arguments.add(new RepresentationPlan.Argument(new InstructionLocation(binding.original(), index),
                                 original, replacement, parameter, actual, null, binding.declaration().toString(), List.of()));
                         hasArgumentChange = true;
@@ -253,6 +591,10 @@ public final class PrimitiveMethodBodyAnalyzer {
                 // Argument adaptation also installs the replacement invocation descriptor.
             }
         }
+    }
+
+    private static boolean isReference(Type type) {
+        return type.getSort() == Type.OBJECT || type.getSort() == Type.ARRAY;
     }
 
     private MethodKey migratedBoxingCall(MethodInsnNode call, OriginValue value, Type expected, Type actual) {
@@ -356,8 +698,9 @@ public final class PrimitiveMethodBodyAnalyzer {
             Type actual = valueType(inputs.get(offset), index);
             if (!actual.equals(target)) conversions.put(first + offset, PrimitiveConversions.opcodes(actual, target));
         }
-        List<Integer> replacementOpcodes = replacement == opcode ? List.of() : List.of(replacement);
-        if (!conversions.isEmpty() || !replacementOpcodes.isEmpty()) addPrimitiveOperation(index, conversions, replacementOpcodes);
+        if (!conversions.isEmpty() || replacement != opcode) {
+            addPrimitiveOperation(index, conversions, List.of(replacement));
+        }
         types.put(instruction(index), result);
         migrated.add(instruction(index));
     }
@@ -702,16 +1045,7 @@ public final class PrimitiveMethodBodyAnalyzer {
                         List.of(), null, true));
             }
         }
-        int base = ParameterRewritePlan.entrySlots(method.access, binding.implementation().descriptor());
-        int next = base;
-        Map<Integer, Integer> starts = new LinkedHashMap<>();
-        if ((method.access & Opcodes.ACC_STATIC) == 0) starts.put(0, 0);
-        for (int slot = (method.access & Opcodes.ACC_STATIC) == 0 ? 1 : 0; slot < method.maxLocals; slot++) {
-            starts.put(slot, next);
-            next += localWidth(slot);
-        }
-        localSlots.clear();
-        localSlots.putAll(starts);
+
     }
 
     private List<ParameterRewritePlan.LocalRange> localRanges() {
@@ -750,45 +1084,6 @@ public final class PrimitiveMethodBodyAnalyzer {
         return List.copyOf(result);
     }
 
-    private int requiredLocals(Map<String, ClassNode> classes) {
-        int end = localSlots.entrySet().stream().mapToInt(entry -> entry.getValue()
-                + localWidth(entry.getKey())).max().orElse(ParameterRewritePlan.entrySlots(method.access,
-                        binding.implementation().descriptor()));
-        for (ParameterRewritePlan.PrimitiveOperation operation : operations) {
-            end += operation.stackTypes().stream().mapToInt(Type::getSize).sum();
-        }
-        Set<InstructionLocation> callLocations = new LinkedHashSet<>();
-        arguments.forEach(argument -> callLocations.add(argument.location()));
-        for (InstructionLocation location : callLocations) {
-            MethodInsnNode call = (MethodInsnNode) flow.instruction(location.instruction());
-            Type[] current = Type.getArgumentTypes(call.desc);
-            for (RepresentationPlan.Argument argument : arguments) {
-                if (argument.location().equals(location)) current[argument.parameter()] = argument.representation();
-            }
-            end += Arrays.stream(current).mapToInt(Type::getSize).sum();
-        }
-        return end;
-    }
-
-    private int localWidth(int slot) {
-        Type[] oldArguments = Type.getArgumentTypes(binding.original().descriptor());
-        Type[] newArguments = Type.getArgumentTypes(binding.implementation().descriptor());
-        int parameterSlot = (method.access & Opcodes.ACC_STATIC) == 0 ? 1 : 0;
-        for (int index = 0; index < oldArguments.length; index++) {
-            if (parameterSlot == slot) return Math.max(oldArguments[index].getSize(), newArguments[index].getSize());
-            parameterSlot += oldArguments[index].getSize();
-        }
-        for (int index = 0; index < flow.instructionCount(); index++) {
-            if (!flow.reachable(index) || !(flow.instruction(index) instanceof VarInsnNode variable)
-                    || variable.var != slot || !isLoadOrStore(variable.getOpcode())) continue;
-            Type type = localAccesses.get(index);
-            if (type != null && type.getSize() == 2) return 2;
-            if (variable.getOpcode() == Opcodes.LLOAD || variable.getOpcode() == Opcodes.LSTORE
-                    || variable.getOpcode() == Opcodes.DLOAD || variable.getOpcode() == Opcodes.DSTORE) return 2;
-        }
-        return 1;
-    }
-
     private boolean hasTouchedInput(int index, int count) {
         return stackInputs(index, count).stream().anyMatch(this::touches);
     }
@@ -801,15 +1096,37 @@ public final class PrimitiveMethodBodyAnalyzer {
         return value != null && value.origins().stream().anyMatch(migrated::contains);
     }
 
+    private Type signatureType(OriginValue value, int index) {
+        Type computed = valueType(value, index);
+        if (value == null) return computed;
+        Type exact = null;
+        for (AbstractInsnNode origin : value.origins()) {
+            if (unknownTypes.contains(origin)) continue;
+            Type type = types.get(origin);
+            if (type == null || exact != null && !exact.equals(type)) return computed;
+            exact = type;
+        }
+        return exact == null ? computed : exact;
+    }
+
     private Type valueType(OriginValue value, int index) {
         if (value == null || value.origins().isEmpty()) return null;
         Type merged = null;
         for (AbstractInsnNode origin : value.origins()) {
+            if (unknownTypes.contains(origin)) continue;
             Type type = types.get(origin);
             if (type == null) type = originalType(origin);
-            if (type == null || !PrimitiveConversions.isNumeric(type)) return type;
-            type = computationType(type);
-            merged = merged == null ? type : promote(merged, type);
+            if (type == null) return null;
+            if (PrimitiveConversions.isNumeric(type)) type = computationType(type);
+            if (merged == null || merged.equals(type)) {
+                merged = type;
+            } else if (PrimitiveConversions.isNumeric(merged) && PrimitiveConversions.isNumeric(type)) {
+                merged = promote(merged, type);
+            } else if (merged.getSort() == Type.OBJECT && type.getSort() == Type.OBJECT) {
+                merged = Type.getObjectType(hierarchy.commonSuperType(merged.getInternalName(), type.getInternalName()));
+            } else {
+                return null;
+            }
         }
         return merged;
     }
@@ -982,6 +1299,7 @@ public final class PrimitiveMethodBodyAnalyzer {
     }
 
     private void issue(String code, int index, int parameter, String message) {
-        issues.add(new Diagnostic(code, binding.original(), index, parameter, message));
+        String detail = binding.synthetic() ? message + "; recursive origins=" + binding.recursiveOrigins() : message;
+        issues.add(new Diagnostic(code, binding.original(), index, parameter, detail));
     }
 }

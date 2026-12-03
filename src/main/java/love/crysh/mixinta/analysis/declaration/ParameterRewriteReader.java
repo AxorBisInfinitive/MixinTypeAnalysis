@@ -52,6 +52,7 @@ public final class ParameterRewriteReader {
             String originalDescriptor = selector.substring(descriptorStart);
             String targetName = targetNames.getFirst();
             boolean remap = (boolean) ClassFiles.value(annotation, "remap", true);
+            boolean recursion = (boolean) ClassFiles.value(annotation, "recursion", false);
             MethodKey mapped = remap
                     ? mappings.apply(source, new MethodKey(targetName, originalName, originalDescriptor))
                     : new MethodKey(targetName, originalName, originalDescriptor);
@@ -112,7 +113,8 @@ public final class ParameterRewriteReader {
             validateDispatch(target, original, source, hierarchy, diagnostics);
             if (changed || returnChanged) {
                 bindings.add(new ParameterRewriteBinding(source, mapped,
-                        new MethodKey(target.name, declaration.name, declaration.desc), original.access, remap, List.of(), List.of()));
+                        new MethodKey(target.name, declaration.name, declaration.desc), original.access, remap,
+                        List.of(), List.of(), recursion, List.of()));
             }
         }
         return List.copyOf(bindings);

@@ -213,7 +213,7 @@ final class RepresentationValidator {
                         && instruction.getOpcode() != Opcodes.POP
                         && instruction.getOpcode() != Opcodes.POP2
                         && !(instruction instanceof TypeInsnNode cast && cast.getOpcode() == Opcodes.CHECKCAST
-                        && cast.desc.equals("java/lang/Long"))
+                        && (cast.desc.equals("java/lang/Long") || hierarchy.isAssignable(cast.desc, representation.getInternalName())))
                         && flow.source().consumed(instruction).stream()
                                 .anyMatch(origin -> origin.getOpcode() != Opcodes.ACONST_NULL && migrated.contains(origin))) {
                     for (MethodFlow.ConsumedInput input : flow.source().inputs(instruction)) {
@@ -276,6 +276,7 @@ final class RepresentationValidator {
             }
             if ((arguments[parameter].getSort() == Type.OBJECT || arguments[parameter].getSort() == Type.ARRAY)
                     && alreadyTypedReference(value, representation, hierarchy, sites)) continue;
+            if (typedHelperArgument(call, arguments[parameter], representation, migration.rules(), classes, hierarchy)) continue;
             if (nullOnly(value) && (arguments[parameter].getSort() == Type.OBJECT || arguments[parameter].getSort() == Type.ARRAY)) continue;
             Migration target = target(site.method(), call, targets, input.inputSymbols, hierarchy);
             boolean matchingTarget = target != null && target.representations().stream().anyMatch(declaration ->
