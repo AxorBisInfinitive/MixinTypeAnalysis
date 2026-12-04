@@ -493,7 +493,7 @@ public final class TypedOverwriteRuntime {
         transition(Phase.ANALYZING);
         started = System.nanoTime();
         try {
-            var plan = prepared.analyze(snapshots, METRICS);
+            var plan = prepared.analyze(snapshots, METRICS, GeneratedClassSources.rewriteTypes(generatedSources, snapshots));
             long outputStarted = System.nanoTime();
             Map<String, byte[]> transformed;
             try {

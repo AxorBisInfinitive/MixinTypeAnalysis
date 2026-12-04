@@ -22,11 +22,14 @@ public @interface TypeRule {
     /** 指向 TypedRewriteParameter 声明，格式为类名.方法名加完整 JVM 描述符。 */
     String migration() default "";
 
-    /** SOURCE、READ、ENCODE 规则指向所属 TypedOverwrite 实现方法，格式为类名.方法名加完整 JVM 描述符。 */
+    /** 指向所属 TypedOverwrite 实现方法，格式为类名.方法名加完整 JVM 描述符。 */
     String overwrite() default "";
 
-    /** SOURCE 匹配 source 方法，ALGORITHM 匹配静态调用，格式为 owner.name 和完整 JVM 描述符。 */
+    /** 匹配冻结的 producer、操作或消费方法，格式为 owner.name 和完整 JVM 描述符。 */
     String method() default "";
+
+    /** ADAPT 可限定到指定的原调用方，格式与 method 相同。 */
+    String caller() default "";
 
     /** ALGORITHM 匹配受支持的 primitive 操作码。 */
     Opcode opcode() default Opcode.NONE;
@@ -39,7 +42,7 @@ public @interface TypeRule {
 
     int version() default 1;
 
-    enum Kind { SOURCE, ENCODE, READ, ALGORITHM }
+    enum Kind { SOURCE, ENCODE, READ, ALGORITHM, ADAPT }
 
     enum Opcode {
         NONE,
@@ -47,7 +50,7 @@ public @interface TypeRule {
         LADD, LSUB, LMUL, LDIV, LREM, LAND, LOR, LXOR, LSHL, LSHR, LUSHR
     }
 
-    enum Binding { RECEIVER, ARGUMENT }
+    enum Binding { RECEIVER, ARGUMENT, RETURN }
 
     /** 同一个辅助方法可通过多条规则绑定多个覆写声明。 */
     @Target(ElementType.METHOD)

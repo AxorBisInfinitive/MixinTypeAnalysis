@@ -10,6 +10,7 @@ import love.crysh.mixinta.analysis.declaration.ParameterRewriteBinding;
 import love.crysh.mixinta.analysis.declaration.ParameterRewriteReader;
 import love.crysh.mixinta.analysis.declaration.RepresentationMigration;
 import love.crysh.mixinta.analysis.declaration.RepresentationRuleReader;
+import love.crysh.mixinta.analysis.declaration.ReferenceRuleReader;
 import love.crysh.mixinta.bytecode.ClassByteSource;
 import love.crysh.mixinta.bytecode.ClassFiles;
 import love.crysh.mixinta.bytecode.ClassHierarchy;
@@ -80,8 +81,8 @@ public final class TypedOverwriteAnalyzer {
         List<Diagnostic> diagnostics = new ArrayList<>();
         Map<String, ClassNode> targets = AnalysisClassReader.readAll(originalSnapshot, diagnostics);
         Map<String, ClassNode> mixins = AnalysisClassReader.readAll(ClassFiles.snapshot(mixinClasses), diagnostics);
-        RepresentationRuleReader.validateBindings(mixins, diagnostics);
         ClassHierarchy hierarchy = new ClassHierarchy(targets, resources);
+        RepresentationRuleReader.validateBindings(mixins, hierarchy, diagnostics);
         List<Migration> migrations = new ArrayList<>();
         List<ParameterRewriteBinding> parameterRewrites = new ArrayList<>();
         List<OverwriteBinding> bindings = new ArrayList<>();
@@ -171,7 +172,8 @@ public final class TypedOverwriteAnalyzer {
                     boolean returnMigration = representations.stream().anyMatch(RepresentationMigration::returnContainer);
                     if (!original.desc.equals(method.desc)) {
                         validateMigration(target, original, method, location, matchingName, hierarchy, representations, diagnostics);
-                    } else if (returnMigration && (original.access & Opcodes.ACC_PRIVATE) == 0) {
+                    }
+                    if (returnMigration && (original.access & Opcodes.ACC_PRIVATE) == 0) {
                         diagnostics.add(problem("UNSUPPORTED_RETURN_CONTAINER_USE", originalKey,
                                 "Return container migration requires a private target method"));
                     }
@@ -179,7 +181,9 @@ public final class TypedOverwriteAnalyzer {
                         diagnostics.add(problem("MULTI_TARGET_NOT_IMPLEMENTED", location, "Parameter migration needs one target class"));
                     }
                     if (!original.desc.equals(method.desc) || !representations.isEmpty()) {
-                        migrations.add(new Migration(originalKey, implementationKey, access, representations));
+                        var referenceRules = ReferenceRuleReader.read(originalKey, location, false, mixins, effectiveTargets,
+                                hierarchy, representations.stream().anyMatch(RepresentationMigration::objectReference), diagnostics);
+                        migrations.add(new Migration(originalKey, implementationKey, access, representations, referenceRules));
                     }
                 }
                 method.access = preparedAccess;
@@ -191,6 +195,11 @@ public final class TypedOverwriteAnalyzer {
                         binding.declaration().descriptor());
                 List<RepresentationMigration> representations = RepresentationRuleReader.read(binding.original(),
                         declarationMethod, mixin.name, targets, mixins, hierarchy, diagnostics, effectiveTargets);
+                if (representations.stream().anyMatch(RepresentationMigration::returnContainer)
+                        && (binding.access() & Opcodes.ACC_PRIVATE) == 0) {
+                    diagnostics.add(problem("UNSUPPORTED_RETURN_CONTAINER_USE", binding.original(),
+                            "Return container migration requires a private target method"));
+                }
                 var rewriteRules = RepresentationRuleReader.readRewriteRules(binding, declarationMethod, mixins, hierarchy,
                         effectiveTargets, diagnostics);
                 var algorithms = AlgorithmRuleReader.read(binding, new ArrayList<>(mixins.values()), hierarchy, effectiveTargets, diagnostics);
@@ -214,7 +223,9 @@ public final class TypedOverwriteAnalyzer {
                     diagnostics.add(problem("SIGNATURE_COLLISION", binding.declaration(), binding.implementation().toString()));
                 }
                 parameterRewrites.add(binding);
-                migrations.add(new Migration(binding.original(), binding.implementation(), binding.access(), representations));
+                var referenceRules = ReferenceRuleReader.read(binding.original(), binding.declaration(), true, mixins, effectiveTargets,
+                        hierarchy, representations.stream().anyMatch(RepresentationMigration::objectReference), diagnostics);
+                migrations.add(new Migration(binding.original(), binding.implementation(), binding.access(), representations, referenceRules));
             }
             if (diagnostics.isEmpty()) OverwriteDeclaration.project(mixin, declarations);
         }
@@ -290,7 +301,8 @@ public final class TypedOverwriteAnalyzer {
         Type originalReturn = Type.getReturnType(original.desc);
         Type implementationReturn = Type.getReturnType(implementation.desc);
         if (!originalReturn.equals(implementationReturn)) {
-            if (originalReturn.equals(Type.LONG_TYPE) && implementationReturn.getSort() == Type.OBJECT) {
+            if (implementationReturn.getSort() == Type.OBJECT
+                    && (originalReturn.equals(Type.LONG_TYPE) || RepresentationMigration.objectChange(originalReturn, implementationReturn))) {
                 MethodKey targetKey = new MethodKey(target.name, original.name, original.desc);
                 if (representations.stream().noneMatch(RepresentationMigration::returnValue)
                         && diagnostics.stream().noneMatch(diagnostic -> diagnostic.code().equals("INVALID_RETURN_VALUE_MIGRATION")

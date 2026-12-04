@@ -53,8 +53,9 @@ final class PrimitiveCallAnalyzer {
                             && PrimitiveConversions.isNumeric(originalReturn) && PrimitiveConversions.isNumeric(implementationReturn)) {
                         changedReturns.add(new ReturnSite(caller, index, migration, List.of(), List.of(), List.of()));
                     }
-                    if (migration.representations().isEmpty()
-                            || migration.representations().stream().allMatch(love.crysh.mixinta.analysis.declaration.RepresentationMigration::returnValue)) {
+                    var encoded = migration.representations().stream().filter(value -> !value.objectReference()).toList();
+                    if (migration.representations().isEmpty() || !encoded.isEmpty()
+                            && encoded.stream().allMatch(love.crysh.mixinta.analysis.declaration.RepresentationMigration::returnValue)) {
                         methodCalls.add(new CallSite(caller, index, migration));
                     }
                 }

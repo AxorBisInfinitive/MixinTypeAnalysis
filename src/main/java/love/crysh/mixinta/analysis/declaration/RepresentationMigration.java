@@ -47,4 +47,17 @@ public record RepresentationMigration(String id, MethodKey target, int parameter
 
     public boolean parameterMigration() { return kind == MigrationKind.PARAMETER; }
 
+    public boolean objectReference() { return originalType.getSort() == Type.OBJECT; }
+
+    public static boolean objectChange(Type before, Type after) {
+        return before.getSort() == Type.OBJECT && after.getSort() == Type.OBJECT && !before.equals(after);
+    }
+
+    public static boolean objectChange(String before, String after) {
+        Type[] first = Type.getArgumentTypes(before);
+        Type[] second = Type.getArgumentTypes(after);
+        if (first.length != second.length) return false;
+        for (int index = 0; index < first.length; index++) if (objectChange(first[index], second[index])) return true;
+        return objectChange(Type.getReturnType(before), Type.getReturnType(after));
+    }
 }

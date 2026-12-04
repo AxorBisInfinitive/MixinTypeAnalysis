@@ -3,6 +3,7 @@ package love.crysh.mixinta.analysis;
 import love.crysh.mixinta.analysis.container.ContainerContract;
 import love.crysh.mixinta.analysis.container.ContainerAnalysis;
 import love.crysh.mixinta.analysis.declaration.ContainerRuleReader;
+import love.crysh.mixinta.analysis.declaration.GeneratedRewriteTypes;
 import love.crysh.mixinta.analysis.declaration.Migration;
 import love.crysh.mixinta.analysis.declaration.ParameterRewriteBinding;
 import love.crysh.mixinta.bytecode.InputSymbols;
@@ -17,7 +18,10 @@ import love.crysh.mixinta.analysis.plan.RepresentationPlan;
 import love.crysh.mixinta.analysis.plan.MethodOverwritePlan;
 import love.crysh.mixinta.analysis.plan.ParameterRewritePlan;
 import love.crysh.mixinta.analysis.plan.MethodBodyProjection;
+import love.crysh.mixinta.analysis.plan.ReferenceContainerPlan;
 import love.crysh.mixinta.analysis.representation.RepresentationBatch;
+import love.crysh.mixinta.analysis.representation.ReferenceRewriteAnalyzer;
+import love.crysh.mixinta.analysis.representation.ReferenceContainerPlanner;
 import love.crysh.mixinta.analysis.representation.RecursiveRewriteAnalyzer;
 import love.crysh.mixinta.analysis.representation.PrimitiveReturnContainerPlanner;
 import love.crysh.mixinta.analysis.plan.RepresentationPlanMerger;
@@ -112,6 +116,21 @@ public final class PreparedOverwrites {
     }
 
     public TransformationPlan analyze(Map<String, byte[]> afterMixins, AnalysisMetrics metrics) {
+        return analyze(afterMixins, metrics, Map.of());
+    }
+
+    public TransformationPlan analyze(Map<String, byte[]> afterMixins, AnalysisMetrics metrics,
+            Map<String, Map<String, String>> generatedTypesByTarget) {
+        List<ParameterRewriteBinding> rewriteDeclarations = this.parameterRewrites;
+        List<Migration> migrationDeclarations = this.migrations;
+        if (!generatedTypesByTarget.isEmpty() && !rewriteDeclarations.isEmpty()) {
+            var generated = new GeneratedRewriteTypes(generatedTypesByTarget);
+            var rewriteTargets = rewriteDeclarations.stream().map(ParameterRewriteBinding::original)
+                    .collect(java.util.stream.Collectors.toSet());
+            rewriteDeclarations = rewriteDeclarations.stream().map(generated::bind).toList();
+            migrationDeclarations = migrationDeclarations.stream()
+                    .map(migration -> rewriteTargets.contains(migration.original()) ? generated.bind(migration) : migration).toList();
+        }
         Map<String, byte[]> snapshot = ClassFiles.snapshot(afterMixins);
         List<Diagnostic> diagnostics = new ArrayList<>();
         Map<String, ClassNode> nodes = AnalysisClassReader.readAll(snapshot, diagnostics);
@@ -125,13 +144,22 @@ public final class PreparedOverwrites {
         for (OverwriteBinding binding : bindings) validateMergedMethods(binding, nodes, originalNodes, diagnostics);
         TypedOverwriteException.throwIfErrors(diagnostics);
         ClassHierarchy inputHierarchy = new ClassHierarchy(nodes, resources);
-        List<Migration> closureContracts = new ArrayList<>(this.migrations);
+        List<Migration> closureContracts = new ArrayList<>(migrationDeclarations);
         bindings.stream().filter(binding -> !binding.migrates()).forEach(binding -> closureContracts.add(
                 new Migration(binding.original(), binding.replacement(), binding.access(), List.of())));
-        List<ParameterRewriteBinding> parameterRewrites = RecursiveRewriteAnalyzer.expand(this.parameterRewrites,
+        var referenceBodies = rewriteDeclarations.stream().filter(binding -> RepresentationMigration.objectChange(
+                binding.original().descriptor(), binding.implementation().descriptor())).toList();
+        var mixedRoots = migrationDeclarations.stream().filter(migration -> migration.representations().stream()
+                .anyMatch(position -> !position.objectReference())).map(Migration::original).collect(java.util.stream.Collectors.toSet());
+        List<ParameterRewriteBinding> parameterRewrites = new ArrayList<>(RecursiveRewriteAnalyzer.expand(
+                rewriteDeclarations.stream().filter(binding -> !referenceBodies.contains(binding)
+                        || mixedRoots.contains(binding.original())).toList(),
                 closureContracts, bindings.stream().map(OverwriteBinding::original)
-                        .collect(java.util.stream.Collectors.toSet()), nodes, inputHierarchy, diagnostics, metrics);
-        List<Migration> migrations = new ArrayList<>(this.migrations);
+                        .collect(java.util.stream.Collectors.toSet()), nodes, inputHierarchy, diagnostics, metrics));
+        Set<MethodKey> expanded = parameterRewrites.stream().map(ParameterRewriteBinding::original)
+                .collect(java.util.stream.Collectors.toSet());
+        referenceBodies.stream().filter(binding -> !expanded.contains(binding.original())).forEach(parameterRewrites::add);
+        List<Migration> migrations = new ArrayList<>(migrationDeclarations);
         parameterRewrites.stream().filter(ParameterRewriteBinding::synthetic).forEach(binding ->
                 migrations.add(RepresentationRuleReader.synthetic(binding,
                         ClassFiles.findMethod(nodes.get(binding.original().owner()), binding.original().name(), binding.original().descriptor()))));
@@ -166,7 +194,50 @@ public final class PreparedOverwrites {
         InputSymbols bodySymbols = parameterRewrites.isEmpty() ? InputSymbols.empty()
                 : InputSymbols.freeze(nodes, Set.of(), identities, inputHierarchy);
         MethodOverwritePlan methodOverwrites = new MethodOverwritePlan(bindings);
-        Set<String> overwrites = new java.util.LinkedHashSet<>(methodOverwrites.apply(nodes, resources));
+        Set<String> overwrites = methodOverwrites.apply(nodes, resources);
+        boolean reference = migrations.stream().anyMatch(migration -> RepresentationMigration.objectChange(
+                migration.original().descriptor(), migration.implementation().descriptor()));
+        return ReferenceRewriteAnalyzer.solve(nodes, migrations, parameterRewrites,
+                bindings.stream().map(OverwriteBinding::original).collect(java.util.stream.Collectors.toSet()),
+                parameterRewrites.isEmpty() ? inputSymbols : bodySymbols, new ClassHierarchy(nodes, resources), metrics,
+                diagnostics, result -> {
+                    // 其余表示约束和输出验证可以淘汰候选，但不能污染其他候选的冻结输入。
+                    Map<String, ClassNode> projection = reference ? copyNodes(nodes) : nodes;
+                    var plan = finishAnalysis(snapshot, projection, migrations, parameterRewrites, inputSymbols, bodySymbols,
+                            inputHierarchy, methodOverwrites, overwrites, result, metrics);
+                    if (reference) plan.applyChanges();
+                    return plan;
+                });
+    }
+
+    private static Map<String, ClassNode> copyNodes(Map<String, ClassNode> nodes) {
+        Map<String, ClassNode> copies = new java.util.LinkedHashMap<>();
+        nodes.forEach((name, input) -> {
+            ClassNode output = new ClassNode();
+            input.accept(output);
+            copies.put(name, output);
+        });
+        return copies;
+    }
+
+    private TransformationPlan finishAnalysis(Map<String, byte[]> snapshot, Map<String, ClassNode> nodes,
+            List<Migration> initialMigrations, List<ParameterRewriteBinding> initialBodies,
+            InputSymbols inputSymbols, InputSymbols bodySymbols, ClassHierarchy inputHierarchy,
+            MethodOverwritePlan methodOverwrites, Set<String> overwritten, ReferenceRewriteAnalyzer.Result referenceResult,
+            AnalysisMetrics metrics) {
+        List<Diagnostic> diagnostics = new ArrayList<>();
+        List<Migration> migrations = new ArrayList<>(initialMigrations);
+        List<ParameterRewriteBinding> parameterRewrites = new ArrayList<>(initialBodies);
+        Set<String> overwrites = new java.util.LinkedHashSet<>(overwritten);
+        var referencePlan = referenceResult.plan();
+        Set<MethodKey> refined = referenceResult.migrations().stream().map(Migration::original)
+                .collect(java.util.stream.Collectors.toSet());
+        parameterRewrites.removeIf(binding -> binding.synthetic() && refined.contains(binding.original()));
+        migrations.removeIf(migration -> refined.contains(migration.original()));
+        parameterRewrites.addAll(referenceResult.bodies());
+        migrations.addAll(referenceResult.migrations());
+        var referenceCalls = referencePlan.apply(nodes, diagnostics);
+        TypedOverwriteException.throwIfErrors(diagnostics);
         List<ParameterRewritePlan> parameterPlans = new ArrayList<>();
         Map<MethodKey, Migration> bodyTargets = new HashMap<>();
         migrations.forEach(migration -> bodyTargets.put(migration.original(), migration));
@@ -190,6 +261,16 @@ public final class PreparedOverwrites {
         TypedOverwriteException.throwIfErrors(diagnostics);
         ProjectedDiagnostics projectedDiagnostics = new ProjectedDiagnostics(projections, parameterRewrites);
         ClassHierarchy hierarchy = new ClassHierarchy(nodes, resources);
+        ReferenceContainerPlan referenceContainerPlan = ReferenceContainerPlan.empty();
+        if (migrations.stream().anyMatch(migration -> RepresentationMigration.objectChange(
+                migration.original().descriptor(), migration.implementation().descriptor()))) {
+            referenceContainerPlan = ReferenceContainerPlanner.plan(nodes, migrations, bodySymbols,
+                    hierarchy, metrics, diagnostics);
+            referenceContainerPlan.apply(nodes, diagnostics);
+            overwrites.addAll(referenceContainerPlan.modifiedClasses());
+        }
+        TypedOverwriteException.throwIfErrors(diagnostics);
+        referenceCalls.stream().filter(call -> !call.action().deferred()).forEach(call -> call.validate(hierarchy, diagnostics));
         java.util.function.BiConsumer<MethodKey, MethodKey> finalConflict = (child, ancestor) -> {
             Diagnostic conflict = problem("FINAL_OVERRIDE_CONFLICT", child, -1, "Overrides final method " + ancestor);
             if (!diagnostics.contains(conflict)) diagnostics.add(conflict);
@@ -260,7 +341,7 @@ public final class PreparedOverwrites {
         for (Migration migration : migrations) {
             byTarget.put(migration.original(), migration);
             if (!migration.representations().isEmpty()) {
-                List<RepresentationMigration> resolved = migration.representations().stream()
+                List<RepresentationMigration> resolved = migration.representations().stream().filter(value -> !value.objectReference())
                         .map(value -> RepresentationRuleReader.resolve(value, nodes, diagnostics)).toList();
                 representations.addAll(resolved);
             }
@@ -268,7 +349,10 @@ public final class PreparedOverwrites {
         projectedDiagnostics.throwIfErrors(diagnostics);
         List<RepresentationPlan> representationPlans = new ArrayList<>();
         if (!representations.isEmpty()) {
-            var batch = RepresentationBatch.analyze(representations, nodes, byTarget, inputSymbols, hierarchy, metrics);
+            Map<MethodKey, Migration> encodedTargets = new HashMap<>();
+            byTarget.forEach((key, migration) -> encodedTargets.put(key, new Migration(migration.original(), migration.implementation(),
+                    migration.access(), migration.representations().stream().filter(value -> !value.objectReference()).toList())));
+            var batch = RepresentationBatch.analyze(representations, nodes, encodedTargets, inputSymbols, hierarchy, metrics);
             diagnostics.addAll(batch.diagnostics());
             batch.plan().ifPresent(representationPlans::add);
         }
@@ -308,7 +392,8 @@ public final class PreparedOverwrites {
         projectedDiagnostics.throwIfErrors(diagnostics);
         validateLocalCapacity(nodes, representationPlans, calls, returns, diagnostics);
         projectedDiagnostics.throwIfErrors(diagnostics);
-        return new TransformationPlan(snapshot, migrations, calls, returns, representationPlans,
+        return new TransformationPlan(snapshot, migrations, calls, returns, representationPlans, referencePlan,
+                referenceContainerPlan,
                 parameterPlans, projections, methodOverwrites, overwrites, resources);
     }
 

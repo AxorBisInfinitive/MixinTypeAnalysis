@@ -421,7 +421,9 @@ public final class PrimitiveMethodBodyAnalyzer {
         for (int index = 0; index < oldArguments.length; index++) {
             AbstractInsnNode origin = parameterOrigin(slot);
             types.put(origin, newArguments[index]);
-            if (!oldArguments[index].equals(newArguments[index])) migrated.add(origin);
+            if (!oldArguments[index].equals(newArguments[index]) && supportedChange(oldArguments[index], newArguments[index])) {
+                migrated.add(origin);
+            }
             slot += oldArguments[index].getSize();
         }
     }

@@ -35,7 +35,7 @@ public final class RepresentationRuleReader {
     }
 
     /** 在方法投影前核对显式规则绑定，确保错误声明不会被类型筛选静默丢弃。 */
-    public static void validateBindings(Map<String, ClassNode> mixins, List<Diagnostic> diagnostics) {
+    public static void validateBindings(Map<String, ClassNode> mixins, ClassHierarchy hierarchy, List<Diagnostic> diagnostics) {
         Map<String, Boolean> declarations = new java.util.HashMap<>();
         for (ClassNode owner : mixins.values()) {
             for (MethodNode method : owner.methods) {
@@ -50,7 +50,7 @@ public final class RepresentationRuleReader {
         for (ClassNode owner : mixins.values()) {
             for (MethodNode method : owner.methods) {
                 for (AnnotationNode rule : ruleAnnotations(method)) {
-                    boolean algorithm = "ALGORITHM".equals(enumValue(rule, "value", ""));
+                    boolean algorithm = "ALGORITHM".equals(enumValue(rule, "value", "")) && !ReferenceRuleReader.referenceRule(rule, method, hierarchy);
                     String overwrite = (String) ClassFiles.value(rule, "overwrite", "");
                     String migration = (String) ClassFiles.value(rule, "migration", "");
                     String key = migration.isEmpty() ? overwrite : migration;
@@ -142,6 +142,13 @@ public final class RepresentationRuleReader {
         if (before.length == after.length) {
             String binding = declarationKey(mixinOwner, implementation);
             for (int parameter = 0; parameter < before.length; parameter++) {
+                if (RepresentationMigration.objectChange(before[parameter], after[parameter])) {
+                    result.add(new RepresentationMigration(target + " parameter=" + parameter, target, parameter,
+                            after[parameter], mixinOwner, List.of(), List.of(), null, null,
+                            new MethodKey(mixinOwner, implementation.name, implementation.desc),
+                            MigrationKind.PARAMETER, before[parameter]));
+                    continue;
+                }
                 if (!before[parameter].equals(Type.LONG_TYPE) || after[parameter].getSort() != Type.OBJECT) {
                     continue;
                 }
@@ -160,6 +167,12 @@ public final class RepresentationRuleReader {
         }
         Type originalReturn = Type.getReturnType(target.descriptor());
         Type implementationReturn = Type.getReturnType(implementation.desc);
+        if (RepresentationMigration.objectChange(originalReturn, implementationReturn)) {
+            result.add(new RepresentationMigration(target + " return value", target, -1, implementationReturn, mixinOwner,
+                    List.of(), List.of(), null, GenericContainerSignatures.remapMixinOwner(implementation.signature, mixinOwner, target.owner()),
+                    new MethodKey(mixinOwner, implementation.name, implementation.desc), MigrationKind.RETURN_VALUE, originalReturn));
+            return result;
+        }
         boolean returnValue = !originalReturn.equals(implementationReturn);
         boolean inferredReturn = originalReturn.equals(Type.LONG_TYPE)
                 && implementationReturn.getSort() == Type.OBJECT
@@ -391,7 +404,7 @@ public final class RepresentationRuleReader {
             List<AnnotationNode> helperRules = ruleAnnotations(helper);
             if (helperRules.isEmpty()) continue;
             for (AnnotationNode rule : helperRules) {
-                if ("ALGORITHM".equals(enumValue(rule, "value", ""))) continue;
+                if ("ALGORITHM".equals(enumValue(rule, "value", "")) || ReferenceRuleReader.referenceRule(rule, helper, hierarchy)) continue;
                 if (bindingKey != null) {
                     String declaredBinding = (String) ClassFiles.value(rule, rewrite ? "migration" : "overwrite", "");
                     if (declaredBinding.isEmpty()) {
@@ -443,7 +456,7 @@ public final class RepresentationRuleReader {
         return rules;
     }
 
-    private static List<AnnotationNode> ruleAnnotations(MethodNode helper) {
+    static List<AnnotationNode> ruleAnnotations(MethodNode helper) {
         List<AnnotationNode> rules = new ArrayList<>();
         AnnotationNode single = ClassFiles.annotation(helper.visibleAnnotations, RULE);
         if (single != null) rules.add(single);
@@ -509,12 +522,12 @@ public final class RepresentationRuleReader {
         return new Migration(binding.original(), binding.implementation(), binding.access(), result);
     }
 
-    private static String enumValue(AnnotationNode annotation, String name, String fallback) {
+    static String enumValue(AnnotationNode annotation, String name, String fallback) {
         Object value = ClassFiles.value(annotation, name, null);
         return value instanceof String[] pair ? pair[1] : fallback;
     }
 
-    private static MethodKey symbol(String text) {
+    static MethodKey symbol(String text) {
         int descriptor = text.indexOf('(');
         int separator = descriptor < 0 ? -1 : Math.max(text.lastIndexOf('.', descriptor), text.lastIndexOf('/', descriptor));
         if (separator <= 0 || separator == descriptor - 1) {

@@ -218,7 +218,9 @@ final class RepresentationSolver {
     private void seedReturnContainers() {
         for (RepresentationMigration declaration : migrations) {
             if (!declaration.returnContainer()) continue;
-            ContainerFlow flow = flows.stream().filter(candidate -> candidate.source().key().equals(declaration.target()))
+            var target = targets.get(declaration.target());
+            var implementation = target == null ? declaration.target() : target.implementation();
+            ContainerFlow flow = flows.stream().filter(candidate -> candidate.source().key().equals(implementation))
                     .findFirst().orElse(null);
             if (flow == null) continue;
             for (int index = 0; index < flow.source().instructionCount(); index++) {
@@ -248,7 +250,7 @@ final class RepresentationSolver {
                 requireStorage(returned, site.point("return"), 0);
             }
             for (MethodContainerSummary summary : methodSummaries.values()) {
-                if ((summary.access() & Opcodes.ACC_PRIVATE) != 0 || summary.method().equals(declaration.target())) continue;
+                if ((summary.access() & Opcodes.ACC_PRIVATE) != 0 || summary.method().equals(implementation)) continue;
                 for (MethodContainerSummary.Returned returned : summary.returns()) {
                     StorageReferences references = callGraph.resolve(summary.method(), returned.value());
                     if (!touchesSelectedStorage(references)) continue;

@@ -34,6 +34,7 @@ public final class AlgorithmRuleReader {
             for (MethodNode helper : mixin.methods) {
                 for (AnnotationNode annotation : annotations(helper)) {
                     if (!"ALGORITHM".equals(enumValue(annotation, "value"))) continue;
+                    if (ReferenceRuleReader.referenceRule(annotation, helper, hierarchy)) continue;
                     String explicitMigration = (String) ClassFiles.value(annotation, "migration", "");
                     String overwrite = (String) ClassFiles.value(annotation, "overwrite", "");
                     if (!overwrite.isEmpty()) {

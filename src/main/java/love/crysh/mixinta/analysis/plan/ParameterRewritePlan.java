@@ -94,7 +94,9 @@ public record ParameterRewritePlan(ParameterRewriteBinding binding, Map<Integer,
                 : ClassFiles.findMethod(owner, binding.implementation().name(), binding.implementation().descriptor());
         if (target == null || !binding.synthetic() && placeholder == null || target.instructions.size() != instructionCount) {
             diagnostics.add(new Diagnostic("PARAMETER_REWRITE_INPUT_CHANGED", binding.original(), -1, -1,
-                    "Target body or signature placeholder changed after analysis"));
+                    target == null ? "Target body is absent" : !binding.synthetic() && placeholder == null
+                            ? "Signature placeholder is absent: " + binding.implementation()
+                            : "Expected " + instructionCount + " instructions, found " + target.instructions.size()));
             return null;
         }
         int offset = entrySlots(target.access, binding.implementation().descriptor());

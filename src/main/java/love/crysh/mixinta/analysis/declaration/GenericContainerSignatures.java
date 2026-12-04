@@ -398,7 +398,7 @@ public final class GenericContainerSignatures {
         return writer.toString();
     }
 
-    /** 保留类型变量和引用泛型，仅同步方法描述符中变化的数值位置。 */
+    /** 保留未变化位置的泛型签名，变化位置使用新描述符，不能沿用旧类型参数。 */
     public static String remapPrimitiveDescriptor(String signature, String original, String replacement) {
         if (signature == null) return null;
         Type[] before = Type.getArgumentTypes(original);
@@ -410,31 +410,22 @@ public final class GenericContainerSignatures {
             public SignatureVisitor visitParameterType() {
                 SignatureVisitor target = super.visitParameterType();
                 int position = parameter++;
-                return primitiveSignature(target, before[position], after[position]);
+                return descriptorType(target, before[position], after[position]);
             }
 
             @Override
             public SignatureVisitor visitReturnType() {
-                return primitiveSignature(super.visitReturnType(), Type.getReturnType(original), Type.getReturnType(replacement));
+                return descriptorType(super.visitReturnType(), Type.getReturnType(original), Type.getReturnType(replacement));
             }
         };
         new SignatureReader(signature).accept(writer);
         return writer.toString();
     }
 
-    private static SignatureVisitor primitiveSignature(SignatureVisitor visitor, Type original, Type replacement) {
+    private static SignatureVisitor descriptorType(SignatureVisitor visitor, Type original, Type replacement) {
         if (original.equals(replacement)) return visitor;
-        return new SignatureVisitor(Opcodes.ASM9) {
-            @Override
-            public void visitBaseType(char descriptor) {
-                if (replacement.getSort() == Type.OBJECT) {
-                    visitor.visitClassType(replacement.getInternalName());
-                    visitor.visitEnd();
-                } else {
-                    visitor.visitBaseType(replacement.getDescriptor().charAt(0));
-                }
-            }
-        };
+        new SignatureReader(replacement.getDescriptor()).acceptType(visitor);
+        return new SignatureVisitor(Opcodes.ASM9) { };
     }
 
     public static List<ElementChange> methodChanges(String original, String updated) {

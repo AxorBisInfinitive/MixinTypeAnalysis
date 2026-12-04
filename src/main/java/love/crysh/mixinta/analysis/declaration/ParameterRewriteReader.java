@@ -89,7 +89,8 @@ public final class ParameterRewriteReader {
                 boolean numericMigration = love.crysh.mixinta.bytecode.PrimitiveConversions.isNumeric(oldParameters[parameter])
                         && love.crysh.mixinta.bytecode.PrimitiveConversions.isNumeric(newParameters[parameter]);
                 boolean referenceMigration = oldParameters[parameter].equals(Type.LONG_TYPE)
-                        && newParameters[parameter].getSort() == Type.OBJECT;
+                        && newParameters[parameter].getSort() == Type.OBJECT
+                        || RepresentationMigration.objectChange(oldParameters[parameter], newParameters[parameter]);
                 if (!numericMigration && !referenceMigration) {
                     diagnostics.add(new Diagnostic("PARAMETER_TYPE_NOT_IMPLEMENTED", source, -1, parameter,
                             oldParameters[parameter] + " -> " + newParameters[parameter]));
@@ -100,7 +101,8 @@ public final class ParameterRewriteReader {
             boolean returnChanged = !oldReturn.equals(newReturn);
             boolean numericReturn = love.crysh.mixinta.bytecode.PrimitiveConversions.isNumeric(oldReturn)
                     && love.crysh.mixinta.bytecode.PrimitiveConversions.isNumeric(newReturn);
-            boolean referenceReturn = oldReturn.equals(Type.LONG_TYPE) && newReturn.getSort() == Type.OBJECT;
+            boolean referenceReturn = oldReturn.equals(Type.LONG_TYPE) && newReturn.getSort() == Type.OBJECT
+                    || RepresentationMigration.objectChange(oldReturn, newReturn);
             if (returnChanged && !numericReturn && !referenceReturn) {
                 diagnostics.add(problem("RETURN_TYPE_NOT_IMPLEMENTED", source, oldReturn + " -> " + newReturn));
             }

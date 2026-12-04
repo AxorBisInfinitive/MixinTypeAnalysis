@@ -40,6 +40,302 @@ class TypedOverwriteIT {
             private static love.crysh.exp.BlockPos read(love.crysh.exp.BlockPos value){return java.util.Objects.requireNonNull(value);}
             """;
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void migratesUnrelatedReferencesAndChecksLateOldCalls(boolean late) throws Exception {
+        String subject = """
+                package love.crysh.exp;
+                public final class Subject {
+                    public static String run() {
+                        Inputs in = new Inputs();
+                        return move(in.start(), in).x() + "/" + in.starts + "/" + in.deltas;
+                    }
+                    public static Block move(Block pos, Inputs in) { return pos.shift(in.delta()); }
+                    public record Block(int x) { Block shift(BlockDelta d) { return new Block(x + d.blocks()); } }
+                    public record BlockDelta(int blocks) {}
+                    public record Section(int x) { Section shift(SectionDelta d) { return new Section(x + d.sections()); } }
+                    public record SectionDelta(int sections) {}
+                    public static final class Inputs {
+                        int starts, deltas;
+                        public Block start() { starts++; return new Block(32); }
+                        public BlockDelta delta() { deltas++; return new BlockDelta(16); }
+                        public Section startSection() { starts++; return new Section(2); }
+                        public SectionDelta sectionDelta() { deltas++; return new SectionDelta(1); }
+                    }
+                }
+                """;
+        Map<String, byte[]> resources = Map.of();
+        if (late) {
+            Path output = compile("late-object-reference", Map.of(SUBJECT, subject, "love.crysh.exp.LateObjectCaller", """
+                    package love.crysh.exp;
+                    public class LateObjectCaller {
+                        public static int run() {
+                            Subject.Inputs in = new Subject.Inputs();
+                            return Subject.move(in.start(), in).x();
+                        }
+                    }
+                    """), List.of());
+            resources = Map.of("late-object-reference.bin", Files.readAllBytes(output.resolve("love/crysh/exp/LateObjectCaller.class")));
+        }
+        String lateBusiness = !late ? "" : """
+                byte[] bytes;
+                try (var input = Main.class.getResourceAsStream("/late-object-reference.bin")) { bytes = input.readAllBytes(); }
+                var lookup = java.lang.invoke.MethodHandles.lookup();
+                ClassFormatError first;
+                try { lookup.defineClass(bytes); throw new AssertionError("Late definition succeeded"); }
+                catch (ClassFormatError failure) { first = failure; }
+                var runtime = Class.forName("love.crysh.mixinta.runtime.TypedOverwriteRuntime");
+                var field = runtime.getDeclaredField("failure");
+                field.setAccessible(true);
+                Object retained = field.get(null);
+                try { lookup.defineClass(bytes); throw new AssertionError("Second late definition succeeded"); }
+                catch (ClassFormatError failure) {
+                    if (retained == null || retained != field.get(null)) throw new AssertionError("Failure was not retained", failure);
+                }
+                System.out.println("OBJECT_REFERENCE_FAILURE_RETAINED");
+                throw first;
+                """;
+        Result result = launch(Map.of(SUBJECT, subject, "love.crysh.exp.Main", """
+                package love.crysh.exp;
+                public final class Main {
+                    public static void main(String[] args) throws Exception {
+                        System.out.println("BUSINESS_EXECUTED");
+                        System.out.println("RESULT=" + Subject.run());
+                        %s
+                    }
+                }
+                """.formatted(lateBusiness)), Map.of("SubjectMixin", mixin("SubjectMixin", 1000, """
+                @love.crysh.mixinta.anno.TypedRewriteParameter(
+                        method="move(Llove/crysh/exp/Subject$Block;Llove/crysh/exp/Subject$Inputs;)Llove/crysh/exp/Subject$Block;",remap=false)
+                public static love.crysh.exp.Subject.Section move(love.crysh.exp.Subject.Section pos, love.crysh.exp.Subject.Inputs in) { return null; }
+                @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,
+                        method="love.crysh.exp.Subject$Inputs.start()Llove/crysh/exp/Subject$Block;")
+                private static love.crysh.exp.Subject.Section start(love.crysh.exp.Subject.Inputs in) { return in.startSection(); }
+                @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,
+                        method="love.crysh.exp.Subject$Inputs.delta()Llove/crysh/exp/Subject$BlockDelta;")
+                private static love.crysh.exp.Subject.SectionDelta delta(love.crysh.exp.Subject.Inputs in) { return in.sectionDelta(); }
+                """)), List.of(), Map.of(), resources);
+        result.contains("RESULT=3/1/1");
+        if (late) {
+            assertNotEquals(0, result.exitCode(), result.log());
+            result.contains("LATE_OLD_DESCRIPTOR", "OBJECT_REFERENCE_FAILURE_RETAINED");
+            assertFalse(result.log().contains("NoSuchMethodError"), result.log());
+        } else result.success();
+    }
+
+    @Test
+    void combinesReferenceAndEncodedContractsOnARetainedHelper() throws Exception {
+        Result result = launch(Map.of(SUBJECT, """
+                package love.crysh.exp;
+                public final class Subject {
+                    public record Block(int x) {}
+                    public record Section(int x) {}
+                    public record Delta(int sections) {}
+                    public static final class Inputs {
+                        public Block block() { return new Block(32); }
+                        public Section section() { return new Section(2); }
+                        public long packed() { return 16L; }
+                        public Delta delta() { return new Delta(1); }
+                    }
+                    public static int run() {
+                        Inputs inputs = new Inputs();
+                        return move(inputs.block(), inputs.packed());
+                    }
+                    public static int move(Block pos, long delta) { return step(pos, delta); }
+                    private static int step(Block pos, long delta) { return pos.x() + legacy(delta); }
+                    private static int legacy(long delta) { return (int) delta; }
+                }
+                """, "love.crysh.exp.Main", """
+                package love.crysh.exp;
+                public final class Main {
+                    public static void main(String[] args) throws Exception {
+                        System.out.println("BUSINESS_EXECUTED");
+                        System.out.println("RESULT=" + Subject.run());
+                        var helper = Subject.class.getDeclaredMethod("step", Subject.Section.class, Subject.Delta.class);
+                        try {
+                            Subject.class.getDeclaredMethod("step", Subject.Block.class, long.class);
+                            throw new AssertionError("Old helper survived");
+                        } catch (NoSuchMethodException expected) {
+                            System.out.println("JOINT_HELPER=" + helper.getParameterCount());
+                        }
+                    }
+                }
+                """), Map.of("SubjectMixin", mixin("SubjectMixin", 1000, """
+                @love.crysh.mixinta.anno.TypedRewriteParameter(
+                        method="move(Llove/crysh/exp/Subject$Block;J)I",remap=false,recursion=true)
+                public static int move(love.crysh.exp.Subject.Section pos, love.crysh.exp.Subject.Delta delta) { return -1; }
+                @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,
+                        method="love.crysh.exp.Subject$Inputs.block()Llove/crysh/exp/Subject$Block;")
+                private static love.crysh.exp.Subject.Section section(love.crysh.exp.Subject.Inputs in) { return in.section(); }
+                @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,
+                        method="love.crysh.exp.Subject$Inputs.packed()J")
+                private static love.crysh.exp.Subject.Delta delta(love.crysh.exp.Subject.Inputs in) { return in.delta(); }
+                @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.ALGORITHM,
+                        method="love.crysh.exp.Subject.legacy(J)I")
+                private static int legacy(love.crysh.exp.Subject.Delta delta) { return delta.sections(); }
+                """)), List.of());
+        result.success();
+        result.contains("RESULT=3", "JOINT_HELPER=2");
+    }
+
+    @Test
+    void rewritesReferenceParametersAndReturnToGeneratedMixinType() throws Exception {
+        Result result = launch(Map.of(SUBJECT, """
+                package love.crysh.exp;
+                public final class Subject {
+                    public record Block(long x) {
+                        public Block fit() { return new Block((int) x); }
+                        public Block advance(int delta) { return new Block(x + delta).fit(); }
+                    }
+                    public static long run() {
+                        return move(new Block(4_000_000_000L).fit()).x();
+                    }
+                    private static Block move(Block position) { return position.advance(2); }
+                }
+                """, "love.crysh.exp.Main", """
+                package love.crysh.exp;
+                public final class Main {
+                    public static void main(String[] args) throws Exception {
+                        System.out.println("BUSINESS_EXECUTED");
+                        System.out.println("RESULT=" + Subject.run());
+                        var move = java.util.Arrays.stream(Subject.class.getDeclaredMethods())
+                                .filter(method -> method.getName().equals("move")).findFirst().orElseThrow();
+                        Class<?> type = move.getReturnType();
+                        if (!type.getName().startsWith("love.crysh.exp.Subject$Wide$")
+                                || move.getParameterTypes()[0] != type || type.getSuperclass() != Object.class) {
+                            throw new AssertionError(move);
+                        }
+                        System.out.println("GENERATED_PARAMETER_AND_RETURN");
+                    }
+                }
+                """), Map.of("SubjectMixin", mixin("SubjectMixin", 1000, """
+                @love.crysh.mixinta.anno.TypedRewriteParameter(
+                        method="move(Llove/crysh/exp/Subject$Block;)Llove/crysh/exp/Subject$Block;",remap=false)
+                private static Wide move(Wide position) { return null; }
+                @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,
+                        method="love.crysh.exp.Subject$Block.fit()Llove/crysh/exp/Subject$Block;")
+                private static Wide widen(love.crysh.exp.Subject.Block position) { return new Wide(position.x()); }
+                @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.ALGORITHM,
+                        method="love.crysh.exp.Subject$Block.advance(I)Llove/crysh/exp/Subject$Block;")
+                private static Wide advance(Wide position, int delta) { return new Wide(position.x() + delta); }
+                public static final class Wide {
+                    private final long x;
+                    public Wide(long x) { this.x = x; }
+                    public long x() { return x; }
+                }
+                """)), List.of());
+        result.success();
+        result.contains("RESULT=4000000002", "GENERATED_PARAMETER_AND_RETURN");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"normal", "oldWrite", "escape"})
+    void migratesReferenceElementsAcrossListWritesReadsAndGenericSignatures(String scenario) throws Exception {
+        String subject = """
+                package love.crysh.exp;
+                public final class Subject {
+                    public record Block(int x, int y) {
+                        public static Block of(int x, int y) { return new Block(x, y); }
+                    }
+                    public static final class Inputs {
+                        public final int x = 17;
+                        public final int y = -23;
+                        public Block start() { return Block.of(17, -23); }
+                    }
+                    private static Block advance(Block position, int dx) {
+                        return Block.of(position.x() + dx, position.y() - dx);
+                    }
+                    public static void run(Block start, int dx) {
+                        java.util.List<Block> history = new java.util.ArrayList<>();
+                        history.add(start);
+                        visit(start, dx, 2, history);
+                        printHistory(history);
+                    }
+                    private static void visit(Block position, int dx, int remaining, java.util.List<Block> history) {
+                        if (remaining == 0) return;
+                        Block next = advance(position, dx);
+                        history.add(next);
+                        visit(next, dx, remaining - 1, history);
+                    }
+                    private static void printHistory(java.util.List<Block> history) {
+                        for (int index = 0; index < history.size(); index++) {
+                            Block position = history.get(index);
+                            System.out.println("POINT=" + position.getClass().getName() + ":" + position);
+                        }
+                    }
+                }
+                """;
+        if (scenario.equals("oldWrite")) {
+            subject = subject.replace("visit(start, dx, 2, history);",
+                    "history.add(Block.of(900, 901)); visit(start, dx, 2, history);");
+        }
+        if (scenario.equals("escape")) {
+            subject = subject.replace("printHistory(history);", "history.toArray(); printHistory(history);");
+        }
+        Result result = launch(Map.of(SUBJECT, subject, "love.crysh.exp.Main", """
+                package love.crysh.exp;
+                public final class Main {
+                    public static void main(String[] args) {
+                        System.out.println("BUSINESS_EXECUTED");
+                        Subject.run(new Subject.Inputs().start(), 100_000);
+                        var method = java.util.Arrays.stream(Subject.class.getDeclaredMethods())
+                                .filter(value -> value.getName().equals("printHistory")).findFirst().orElseThrow();
+                        var element = (java.lang.reflect.ParameterizedType) method.getGenericParameterTypes()[0];
+                        Class<?> generated = (Class<?>) element.getActualTypeArguments()[0];
+                        if (method.getParameterTypes()[0] != java.util.List.class
+                                || !generated.getName().contains("Wide")) throw new AssertionError(method);
+                        System.out.println("LIST_SIGNATURE=" + generated.getName());
+                    }
+                }
+                """), Map.of("SubjectMixin", mixin("SubjectMixin", 1000, """
+                @love.crysh.mixinta.anno.TypedRewriteParameter(
+                        method="run(Llove/crysh/exp/Subject$Block;I)V",remap=false,recursion=true)
+                private static void run(Wide start, int dx) {}
+                @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.SOURCE,
+                        migration="fixture.mixin.SubjectMixin.run(Lfixture/mixin/SubjectMixin$Wide;I)V",
+                        method="love.crysh.exp.Subject$Inputs.start()Llove/crysh/exp/Subject$Block;")
+                private static Wide create(love.crysh.exp.Subject.Inputs inputs) {
+                    return new Wide(inputs.x, inputs.y);
+                }
+                @love.crysh.mixinta.anno.TypeRule(value=love.crysh.mixinta.anno.TypeRule.Kind.ALGORITHM,
+                        migration="fixture.mixin.SubjectMixin.run(Lfixture/mixin/SubjectMixin$Wide;I)V",
+                        method="love.crysh.exp.Subject.advance(Llove/crysh/exp/Subject$Block;I)Llove/crysh/exp/Subject$Block;")
+                private static Wide advance(Wide position, int dx) { return new Wide(position.x + dx, position.y - dx); }
+                public static final class Wide {
+                    private final long x;
+                    private final long y;
+                    private Wide(long x, long y) { this.x = x; this.y = y; }
+                    @Override public String toString() { return "Wide[x=" + x + ", y=" + y + "]"; }
+                }
+                """)), scenario.equals("normal")
+                        ? List.of("-Dmixinta.debug.export=true", "-Duser.dir=" + temporary) : List.of());
+        if (scenario.equals("oldWrite")) {
+            result.failure("UNRESOLVED_REFERENCE_USE", "List.add(Ljava/lang/Object;)Z");
+            return;
+        }
+        if (scenario.equals("escape")) {
+            result.failure("UNKNOWN_REFERENCE_CONTAINER_USE");
+            return;
+        }
+        result.success();
+        result.contains("POINT=", "Wide[x=200017, y=-200023]", "LIST_SIGNATURE=");
+        assertEquals(3, result.log().lines().filter(line -> line.contains("POINT=")).count(), result.log());
+        var outputSubject = love.crysh.mixinta.bytecode.ClassFiles.read(Files.readAllBytes(
+                temporary.resolve(".mixinta.out/class/love/crysh/exp/Subject.class")));
+        var printHistory = outputSubject.methods.stream().filter(method -> method.name.equals("printHistory")).findFirst().orElseThrow();
+        String printList = love.crysh.mixinta.analysis.declaration.GenericContainerSignatures
+                .methodTypeSignature(printHistory.signature, 0);
+        var generated = love.crysh.mixinta.analysis.declaration.GenericContainerSignatures.exactTypeArgument(
+                printList, "java/util/List", 0, List.of());
+        assertTrue(generated.getInternalName().contains("Wide"), printHistory.signature);
+        var visit = outputSubject.methods.stream().filter(method -> method.name.equals("visit")).findFirst().orElseThrow();
+        assertTrue(visit.desc.contains(generated.getInternalName()), visit.desc);
+        String visitList = love.crysh.mixinta.analysis.declaration.GenericContainerSignatures
+                .methodTypeSignature(visit.signature, 3);
+        assertEquals(generated, love.crysh.mixinta.analysis.declaration.GenericContainerSignatures.exactTypeArgument(
+                visitList, "java/util/List", 0, List.of()));
+    }
+
     @Test
     void infersRecursiveNumericTargetsThroughRuntime() throws Exception {
         Result result = launch(Map.of(

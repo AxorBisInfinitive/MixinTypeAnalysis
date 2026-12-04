@@ -63,6 +63,20 @@ final class GeneratedClassSources {
         }
     }
 
+    static Map<String, Map<String, String>> rewriteTypes(Map<String, Source> sources, Map<String, byte[]> inputs) {
+        Map<String, Map<String, String>> result = new LinkedHashMap<>();
+        for (Source source : sources.values()) {
+            if (source.target().isEmpty() || !inputs.containsKey(source.name())) continue;
+            var types = result.computeIfAbsent(source.target().replace('.', '/'), unused -> new LinkedHashMap<>());
+            String original = source.original().replace('.', '/');
+            String previous = types.putIfAbsent(original, source.name());
+            if (previous != null && !previous.equals(source.name())) {
+                throw new IllegalStateException("AMBIGUOUS_GENERATED_TYPE " + source.target() + " " + original);
+            }
+        }
+        return result;
+    }
+
     static byte[] normalize(RuntimeSnapshot snapshot, String name, byte[] bytes, IMixinTransformer transformer,
             ClassByteSource dependencies) {
         if (snapshot.identities().isEmpty()) return bytes;

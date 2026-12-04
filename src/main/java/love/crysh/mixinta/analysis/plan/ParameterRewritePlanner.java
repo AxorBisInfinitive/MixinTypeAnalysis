@@ -2,6 +2,7 @@ package love.crysh.mixinta.analysis.plan;
 
 import love.crysh.mixinta.analysis.declaration.Migration;
 import love.crysh.mixinta.analysis.declaration.ParameterRewriteBinding;
+import love.crysh.mixinta.analysis.declaration.RepresentationMigration;
 import love.crysh.mixinta.analysis.representation.MethodBodyRewriteAnalyzer;
 import love.crysh.mixinta.analysis.representation.PrimitiveMethodBodyAnalyzer;
 import love.crysh.mixinta.bytecode.ClassFiles;
@@ -56,7 +57,8 @@ public final class ParameterRewritePlanner {
             MethodBodyEdits collected = MethodBodyRewriteAnalyzer.collect(binding, classes, targets, symbols, hierarchy, diagnostics, facts);
             if (collected != null) edits.add(collected);
         }
-        return edits.isEmpty() ? null : build(binding, edits, classes, diagnostics, facts);
+        return edits.isEmpty() && !RepresentationMigration.objectChange(binding.original().descriptor(), binding.implementation().descriptor())
+                ? null : build(binding, edits, classes, diagnostics, facts);
     }
 
     public static ParameterRewritePlan build(ParameterRewriteBinding binding, List<MethodBodyEdits> fragments,

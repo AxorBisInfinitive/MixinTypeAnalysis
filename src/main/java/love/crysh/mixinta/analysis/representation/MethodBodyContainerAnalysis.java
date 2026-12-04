@@ -5,7 +5,6 @@ import love.crysh.mixinta.analysis.container.ContainerAnalysis;
 import love.crysh.mixinta.analysis.container.ContainerContract;
 import love.crysh.mixinta.analysis.declaration.ParameterRewriteBinding;
 import love.crysh.mixinta.analysis.declaration.Migration;
-import love.crysh.mixinta.analysis.declaration.GenericContainerSignatures;
 import love.crysh.mixinta.analysis.declaration.RepresentationMigration;
 import love.crysh.mixinta.analysis.flow.MethodFlow;
 import love.crysh.mixinta.analysis.flow.OriginValue;
@@ -88,7 +87,9 @@ public final class MethodBodyContainerAnalysis {
             Type[] after = Type.getArgumentTypes(binding.implementation().descriptor());
             int slot = (binding.access() & Opcodes.ACC_STATIC) == 0 ? 1 : 0;
             for (int parameter = 0; parameter < before.length; parameter++) {
-                if (!before[parameter].equals(after[parameter])) values.put(new InstructionLocation(binding.original(), -1 - slot), after[parameter]);
+                if (before[parameter].equals(Type.LONG_TYPE) && after[parameter].getSort() == Type.OBJECT) {
+                    values.put(new InstructionLocation(binding.original(), -1 - slot), after[parameter]);
+                }
                 slot += before[parameter].getSize();
             }
         }
@@ -287,11 +288,10 @@ public final class MethodBodyContainerAnalysis {
             }
         }
         var method = ClassFiles.findMethod(classes.get(root.original().owner()), root.original().name(), root.original().descriptor());
-        String implementationSignature = GenericContainerSignatures.remapPrimitiveDescriptor(method.signature,
-                root.original().descriptor(), root.implementation().descriptor());
+        // 容器补丁在保留体的旧描述符上合并，标量签名由最终方法体投影更新。
         return new RepresentationMigration(root.declaration() + " body " + representation, root.original(), position,
                 representation, root.declaration().owner(), binding.representationRules(), binding.containers(),
-                method.signature, implementationSignature, root.implementation(), position < 0 ? love.crysh.mixinta.model.MigrationKind.RETURN_VALUE
+                method.signature, method.signature, root.implementation(), position < 0 ? love.crysh.mixinta.model.MigrationKind.RETURN_VALUE
                         : love.crysh.mixinta.model.MigrationKind.PARAMETER, Type.LONG_TYPE);
     }
 
