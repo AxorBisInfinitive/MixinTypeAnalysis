@@ -58,20 +58,19 @@ public final class Main {
         if (remaining == 0) {
             return position;
         }
-        BlockPos next = add(position, scale(step, weight));
+        BlockPos next = position.add(step.scale(weight));
         history.add(next);
         return repeat(next, step, weight, remaining - 1, history);
     }
 
-    private static BlockPos add(BlockPos left, BlockPos right) {
-        return new BlockPos(left.x() + right.x(), left.y() + right.y(), left.z() + right.z());
-    }
-
-    private static BlockPos scale(BlockPos position, double weight) {
-        return new BlockPos((int) Math.round(position.x() * weight),
-                (int) Math.round(position.y() * weight), (int) Math.round(position.z() * weight));
-    }
-
     public record BlockPos(int x, int y, int z) {
+        public BlockPos add(BlockPos other) {
+            return new BlockPos(x + other.x, y + other.y, z + other.z);
+        }
+
+        public BlockPos scale(double weight) {
+            return new BlockPos((int) Math.round(x * weight),
+                    (int) Math.round(y * weight), (int) Math.round(z * weight));
+        }
     }
 }

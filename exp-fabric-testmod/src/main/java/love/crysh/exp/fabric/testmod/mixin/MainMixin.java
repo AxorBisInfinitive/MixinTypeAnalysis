@@ -1,7 +1,6 @@
 package love.crysh.exp.fabric.testmod.mixin;
 
 import love.crysh.exp.Main;
-import love.crysh.exp.Main.BlockPos;
 import love.crysh.mixinta.anno.TypeRule;
 import love.crysh.mixinta.anno.TypedRewriteParameter;
 import org.spongepowered.asm.mixin.Mixin;
@@ -25,21 +24,6 @@ public class MainMixin {
         return new WidePos(inputs.stepX, inputs.stepY, inputs.stepZ);
     }
 
-    @TypeRule(value = TypeRule.Kind.ALGORITHM,
-            migration = "love.crysh.exp.fabric.testmod.mixin.MainMixin.display(Ljava/lang/String;Llove/crysh/exp/fabric/testmod/mixin/MainMixin$WidePos;Llove/crysh/exp/fabric/testmod/mixin/MainMixin$WidePos;DI)V",
-            method = "love.crysh.exp.Main.add(Llove/crysh/exp/Main$BlockPos;Llove/crysh/exp/Main$BlockPos;)Llove/crysh/exp/Main$BlockPos;")
-    private static WidePos add(WidePos left, WidePos right) {
-        return new WidePos(left.x + right.x, left.y + right.y, left.z + right.z);
-    }
-
-    @TypeRule(value = TypeRule.Kind.ALGORITHM,
-            migration = "love.crysh.exp.fabric.testmod.mixin.MainMixin.display(Ljava/lang/String;Llove/crysh/exp/fabric/testmod/mixin/MainMixin$WidePos;Llove/crysh/exp/fabric/testmod/mixin/MainMixin$WidePos;DI)V",
-            method = "love.crysh.exp.Main.scale(Llove/crysh/exp/Main$BlockPos;D)Llove/crysh/exp/Main$BlockPos;")
-    private static WidePos scale(WidePos position, double weight) {
-        return new WidePos(Math.round(position.x * weight),
-                Math.round(position.y * weight), Math.round(position.z * weight));
-    }
-
     public static final class WidePos {
         private final long x;
         private final long y;
@@ -49,6 +33,14 @@ public class MainMixin {
             this.x = x;
             this.y = y;
             this.z = z;
+        }
+
+        public WidePos add(WidePos other) {
+            return new WidePos(x + other.x, y + other.y, z + other.z);
+        }
+
+        public WidePos scale(double weight) {
+            return new WidePos(Math.round(x * weight), Math.round(y * weight), Math.round(z * weight));
         }
 
         @Override
